@@ -362,7 +362,10 @@ fn writeLayout(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: Ty
     // the field is declared in
     var container: ?Index = null;
     if (e) |x| switch (a.body.expr(x)) {
-        .field_access => |f| container = a.exprType(f.lhs).asType(),
+        .field_access => |f| {
+            const lhs = a.exprType(f.lhs);
+            container = lhs.asType() orelse lhs.ty;
+        },
         else => {},
     };
     if (container == null) container = try queries.containerType(r, .{ .file = it.file, .container = item.container }, if (a.seeded) |s| s.inst else null);

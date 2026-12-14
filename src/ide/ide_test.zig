@@ -11073,7 +11073,7 @@ test "hover on a reference in a coercing context shows its own type" {
         .{ "default;\n    const e", "```zig\nconst default: Color = .red\n```" },
         .{ "G2;\n    const n", "```zig\nconst G2: u8 = 2\n```" },
         .{ "n;", "```zig\nconst n: comptime_int = 5\n```" },
-        .{ "v);", "```zig\nv: u8\n```" },
+        .{ "v);", "```zig\nv: u8\n```\n\noffset: 0" },
         .{ "null)", "```zig\n?u8 = null\n```" },
     };
     for (cases) |c| {
@@ -11538,6 +11538,42 @@ test "hover shows the offset of a struct field" {
             std.debug.print("hover at `{s}`: {s}\n", .{ c[0], info.text });
             return err;
         };
+    }
+}
+
+test "hover shows the offset of a field in a generic container instance" {
+    const text =
+        \\fn Pair(comptime T: type) type {
+        \\    return struct { first: u8, second: T };
+        \\}
+        \\const P = Pair(u32);
+        \\fn use(p: P, ptr: *P) void {
+        \\    _ = p.first;
+        \\    _ = p.second;
+        \\    _ = ptr.first;
+        \\    _ = ptr.second;
+        \\}
+        \\
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    try w.setTarget(try targetOf("x86_64-linux-musl"));
+    const file = (try w.add("/p/main.zig", text)).file;
+    var ctx = w.db.beginRead(w.arena.allocator());
+    defer ctx.end();
+    var r = resolver(&w, &ctx);
+    const cases = [_]struct { []const u8, []const u8 }{
+        // Auto layout reorders the fields by alignment: `second` is before `first`.
+        .{ "p.first", "offset: 4" },
+        .{ "p.second", "offset: 0" },
+        .{ "ptr.first", "offset: 4" },
+        .{ "ptr.second", "offset: 0" },
+    };
+    for (cases) |c| {
+        const needle = c[0];
+        const info = try hover.hover(&r, file, @intCast(std.mem.indexOf(u8, text, needle).? + needle.len - 1), &.{}, .count) orelse return error.NoHover;
+        try testing.expectEqualStrings(c[1], layoutLine(info.text, "offset: ") orelse "");
     }
 }
 
