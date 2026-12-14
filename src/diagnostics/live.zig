@@ -261,9 +261,9 @@ pub const Prepared = struct {
     mutex: Io.Mutex = .init,
     /// Results kept for `take`, oldest first
     entries: std.ArrayList(Entry) = .empty,
-    /// Hash of the text most recently prepared (put) for each file: an unchanged text is not
-    /// prepared again, whether or not its result is still in `entries`. Never pruned: 8 bytes per
-    /// file ever prepared.
+    /// Hash of the text, mode and checker most recently prepared (put) for each file: the same
+    /// inputs are not prepared again, whether or not the result is still in `entries`. Never
+    /// pruned: 8 bytes per file ever prepared.
     last: std.AutoHashMapUnmanaged(Vfs.FileId, u64) = .empty,
     /// Number of `take` hits (for statistics and tests)
     hits: usize = 0,
@@ -289,7 +289,13 @@ pub const Prepared = struct {
     }
 
     pub fn hash(text: []const u8, mode: Mode, backend: Backend) u64 {
-        return std.hash.Wyhash.hash(@as(u64, @backingInt(mode)) << 8 | @backingInt(std.meta.activeTag(backend)), text);
+        var hasher: std.hash.Wyhash = .init(@as(u64, @backingInt(mode)) << 8 | @backingInt(std.meta.activeTag(backend)));
+        if (backend == .subprocess) {
+            hasher.update(backend.subprocess);
+            hasher.update(&.{0});
+        }
+        hasher.update(text);
+        return hasher.final();
     }
 
     /// Whether this text of the file still needs to be prepared. A text counts as prepared only
@@ -721,6 +727,20 @@ test "prepared results: a subprocess result is matched by its executable" {
     try std.testing.expectEqual(null, try p.take(gpa, io, "const a = ;", .zig, .in_process));
     const r = (try p.take(gpa, io, "const a = ;", .zig, .{ .subprocess = "zig-a" })).?;
     r.destroy(gpa);
+}
+
+test "prepared results: changing the zig executable prepares the text again" {
+    // Switching from one zig executable to another left the text marked as prepared, so the
+    // publish ran the new `zig ast-check` inside its read transaction
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p: Prepared = .{ .gpa = gpa };
+    defer p.deinit();
+    const file: Vfs.FileId = @fromBackingInt(@as(u32, 1));
+    const text = "const a = ;";
+    try p.put(io, file, text, .zig, .{ .subprocess = "zig-a" }, try check(gpa, text, .zig));
+    try std.testing.expect(!p.claim(io, file, Prepared.hash(text, .zig, .{ .subprocess = "zig-a" })));
+    try std.testing.expect(p.claim(io, file, Prepared.hash(text, .zig, .{ .subprocess = "zig-b" })));
 }
 
 test "prepared results: a failed put does not record the text as prepared" {
