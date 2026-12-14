@@ -2310,12 +2310,43 @@ const Inferrer = struct {
             var types: std.ArrayList(Index) = .empty;
             for (args) |a| try types.append(inf.scratch, inf.get(a).ty);
             if (eq(u8, name, "@min") or eq(u8, name, "@max")) {
-                // Matches the compiler: with float arguments, take the float type with the
-                // largest bit width; for integers, take the smallest integer type that holds the
-                // result range
-                for (types.items) |t| if (ip.isFloat(t)) return .{ .ty = value.minMaxFloatType(ip, types.items) orelse try inf.peer(types.items) };
                 const operands = try inf.scratch.alloc(TypedValue, args.len);
                 for (args, operands) |a, *o| o.* = inf.get(a);
+                // Vector operands must all have the same length; a scalar operand mixed with a
+                // vector is a compile error
+                var vector_len: ?u32 = null;
+                var has_vector = false;
+                for (types.items) |t| switch (ip.key(t)) {
+                    .vector_type => |v| {
+                        has_vector = true;
+                        if (vector_len) |len| {
+                            if (len != v.len) return .unknown;
+                        } else vector_len = v.len;
+                    },
+                    else => {},
+                };
+                if (has_vector) {
+                    for (types.items) |t| if (ip.key(t) != .vector_type) return .unknown;
+                }
+                // Matches the compiler: with float arguments or float vector elements, take the
+                // widest float type
+                const scalar_types = try inf.scratch.alloc(Index, types.items.len);
+                var has_float = false;
+                for (types.items, scalar_types) |t, *scalar| {
+                    scalar.* = switch (ip.key(t)) {
+                        .vector_type => |v| v.child,
+                        else => t,
+                    };
+                    if (ip.isFloat(scalar.*)) has_float = true;
+                }
+                if (has_float) {
+                    const child = value.minMaxFloatType(ip, scalar_types) orelse if (vector_len == null)
+                        return .{ .ty = try inf.peer(types.items) }
+                    else
+                        return .unknown;
+                    return .{ .ty = if (vector_len) |len| try ip.get(.{ .vector_type = .{ .len = len, .child = child } }) else child };
+                }
+                // For integers, take the smallest integer type that holds the result range
                 return .{ .ty = try value.minMaxIntType(ip, inf.scratch, eq(u8, name, "@min"), operands) orelse try inf.peer(types.items) };
             }
             // The absolute value of a signed integer is the unsigned integer of the same bit width

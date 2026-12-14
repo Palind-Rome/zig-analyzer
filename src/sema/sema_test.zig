@@ -5934,6 +5934,26 @@ test "@min and @max narrow the result type like the compiler" {
     });
 }
 
+test "@min and @max infer mixed vector operand types like the compiler" {
+    // Expected types are those of zig 0.17.1.
+    try expectTypes(
+        \\const known_u16_f16 = @min(@as(@Vector(2, u16), .{ 65535, 1 }), @as(@Vector(2, f16), .{ 2, 2 }));
+        \\const scalar_vector = @min(5, @as(@Vector(2, f16), .{ 1, 2 }));
+        \\fn probe(u8v: @Vector(2, u8), f16v: @Vector(2, f16), f32v: @Vector(2, f32)) void {
+        \\    const min_u8_f16 = @min(u8v, f16v);
+        \\    const min_f16_f32 = @min(f16v, f32v);
+        \\    const max_f32_f16 = @max(f32v, f16v);
+        \\    _ = .{ min_u8_f16, min_f16_f32, max_f32_f16 };
+        \\}
+    , &.{
+        .{ "known_u16_f16", "@Vector(2, f16)" },
+        .{ "scalar_vector", "unknown" },
+        .{ "min_u8_f16", "@Vector(2, f16)" },
+        .{ "min_f16_f32", "@Vector(2, f32)" },
+        .{ "max_f32_f16", "@Vector(2, f32)" },
+    });
+}
+
 test "!, @intFromBool, @min and @max work element-wise on vectors" {
     // Expected values are the results of zig 0.17.0 (`@compileLog(@TypeOf(not_v), ...,
     // @TypeOf(lim))` prints `@Vector(4, bool)`, `@Vector(4, u1)`, `@Vector(4, u8)`,
