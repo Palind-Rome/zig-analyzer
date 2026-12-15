@@ -262,9 +262,11 @@ fn writeBlock(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: Typ
     else
         try render.exprAlloc(r, tv);
     w.print("```zig\n{s}\n```", .{code}) catch return error.OutOfMemory;
-    if (opts.layout) try writeLayout(w, r, a, def, tv, e);
+    var at = a;
+    at.seeded = seeded;
+    if (opts.layout) try writeLayout(w, r, at, def, tv, e);
     if (opts.fqn) if (def) |d| switch (d) {
-        .item => |it| if (try render.declName(r, r.arena, it.file, it.item, defInstance(a, e, seeded))) |name|
+        .item => |it| if (try render.declName(r, r.arena, it.file, it.item, defInstance(at, e))) |name|
             w.print("\n\nfqn: `{s}`", .{name}) catch return error.OutOfMemory,
         else => {},
     };
@@ -320,14 +322,11 @@ fn writeErrors(w: *std.Io.Writer, r: *Resolver, def: ?Def, tv: TypedValue) resol
 
 /// The instance of the container that declares the definition shown at `e`, when it is known: the
 /// container type of a member access (`Gen(u16).Inner`, also through pointers and optionals), or
-/// the call-site instance that the hover is inferred under (`seeded`)
-fn defInstance(a: context.At, e: ?Body.ExprId, seeded: ?seed.Seed) ?Index {
+/// the call-site instance that the hover is inferred under (`a.seeded`)
+fn defInstance(a: context.At, e: ?Body.ExprId) ?Index {
     if (e) |x| switch (a.body.expr(x)) {
         .field_access => |fa| {
-            // The type of the left-hand side under the instance the hover is inferred under
-            var at = a;
-            at.seeded = seeded;
-            const tv = at.exprType(fa.lhs);
+            const tv = a.exprType(fa.lhs);
             var t = tv.asType() orelse tv.ty;
             while (true) {
                 t = switch (a.ip.key(t)) {
@@ -340,7 +339,7 @@ fn defInstance(a: context.At, e: ?Body.ExprId, seeded: ?seed.Seed) ?Index {
         },
         else => {},
     };
-    return if (seeded) |s| s.inst else null;
+    return if (a.seeded) |s| s.inst else null;
 }
 
 /// The size and alignment of the type `tv` when it is the value of a type, and the byte offset of
@@ -364,7 +363,10 @@ fn writeLayout(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: Ty
     if (e) |x| switch (a.body.expr(x)) {
         .field_access => |f| {
             const lhs = a.exprType(f.lhs);
-            container = lhs.asType() orelse if (lhs.ty != .unknown) lhs.ty else null;
+            container = lhs.asType() orelse switch (lhs.ty) {
+                .unknown, .type_type => null,
+                else => lhs.ty,
+            };
         },
         else => {},
     };

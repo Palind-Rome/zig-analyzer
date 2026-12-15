@@ -11552,6 +11552,10 @@ test "hover shows the offset of a field in a generic container instance" {
         \\    _ = p.second;
         \\    _ = ptr.first;
         \\    _ = ptr.second;
+        \\    examine(u32, p);
+        \\}
+        \\fn examine(comptime T: type, pair: Pair(T)) void {
+        \\    _ = pair.second;
         \\}
         \\
     ;
@@ -11569,6 +11573,7 @@ test "hover shows the offset of a field in a generic container instance" {
         .{ "p.second", "offset: 0" },
         .{ "ptr.first", "offset: 4" },
         .{ "ptr.second", "offset: 0" },
+        .{ "pair.second", "offset: 0" },
     };
     for (cases) |c| {
         const needle = c[0];
