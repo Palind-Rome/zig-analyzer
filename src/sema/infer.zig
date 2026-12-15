@@ -2344,6 +2344,10 @@ const Inferrer = struct {
                         return .{ .ty = try inf.peer(types.items) }
                     else
                         return .unknown;
+                    for (args, operands, scalar_types) |arg, o, scalar| {
+                        if (scalar == .comptime_int_type or !ip.isInt(scalar) or o.val != null or try inf.comptimeKnown(arg)) continue;
+                        if (!intFitsFloat(ip, scalar, child)) return .unknown;
+                    }
                     return .{ .ty = if (vector_len) |len| try ip.get(.{ .vector_type = .{ .len = len, .child = child } }) else child };
                 }
                 // For integers, take the smallest integer type that holds the result range
@@ -4208,12 +4212,22 @@ const Inferrer = struct {
             .slice => |x| return inf.anyRuntime(&.{ x.lhs, x.start, x.end orelse x.start }, depth),
             .deref, .unwrap_optional => |x| return inf.anyRuntime(&.{x}, depth),
             .@"catch" => |x| return inf.anyRuntime(&.{x.lhs}, depth),
+            .init => |in| {
+                if (tv.ty == .unknown) return .uncertain;
+                var all_comptime = true;
+                for (in.fields) |fl| switch (try inf.knownness(fl.value, depth + 1)) {
+                    .runtime => return .runtime,
+                    .uncertain => all_comptime = false,
+                    .comptime_known => {},
+                };
+                return if (all_comptime) .comptime_known else .uncertain;
+            },
             .builtin_call => |c| {
                 if (c.args.len == 0) return .uncertain;
                 // Cast builtins depend on the value being cast (the last argument), and `@field`
                 // on the object
                 const casts = [_][]const u8{ "@as", "@intCast", "@truncate", "@bitCast", "@floatCast", "@floatFromInt", "@intFromFloat", "@ptrCast", "@alignCast", "@constCast", "@volatileCast", "@intFromEnum", "@enumFromInt", "@intFromBool", "@intFromPtr", "@errorCast" };
-                for (casts) |n| if (std.mem.eql(u8, c.name, n)) return inf.anyRuntime(c.args[c.args.len - 1 ..], depth);
+                for (casts) |n| if (std.mem.eql(u8, c.name, n)) return inf.knownness(c.args[c.args.len - 1], depth + 1);
                 if (std.mem.eql(u8, c.name, "@field")) return inf.anyRuntime(c.args[0..1], depth);
                 return .uncertain;
             },
