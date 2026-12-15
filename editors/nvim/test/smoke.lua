@@ -242,6 +242,32 @@ local health = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
 check(health:find('server (`cmd`): ', 1, true) ~= nil and health:find('zig_analyzer is enabled') ~= nil,
   ':checkhealth zig-analyzer')
 
+-- A manual update check uses the running server, without an installed release to fall back to
+local data_home = vim.fn.tempname()
+local old_data_home = vim.env.XDG_DATA_HOME
+vim.env.XDG_DATA_HOME = data_home
+local update = require('zig-analyzer.update')
+local metadata = dir .. '/metadata.json'
+vim.fn.writefile({ '{"schema":1,"latest":"v99.99.99","versions":[]}' }, metadata)
+update.url = 'file://' .. metadata
+local notices = {}
+local original_notify = vim.notify
+vim.notify = function(message, ...)
+  table.insert(notices, message)
+  original_notify(message, ...)
+end
+vim.cmd('ZigAnalyzer checkUpdates')
+local version = restarted and restarted.server_info and restarted.server_info.version
+local expected = version and ('v99.99.99 is available (running %s)'):format(version) or ''
+vim.wait(5000, function()
+  return expected ~= '' and vim.iter(notices):any(function(message) return message:find(expected, 1, true) ~= nil end)
+end, 50)
+vim.notify = original_notify
+vim.env.XDG_DATA_HOME = old_data_home
+vim.fn.delete(data_home, 'rf')
+check(expected ~= '' and vim.iter(notices):any(function(message) return message:find(expected, 1, true) ~= nil end),
+  ':ZigAnalyzer checkUpdates uses the running server version')
+
 for _, c in ipairs(vim.lsp.get_clients()) do c:stop(true) end
 vim.fn.delete(dir, 'rf')
 print(failures == 0 and 'all checks passed' or (failures .. ' checks failed'))
