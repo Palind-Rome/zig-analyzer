@@ -364,7 +364,7 @@ fn writeLayout(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: Ty
     if (e) |x| switch (a.body.expr(x)) {
         .field_access => |f| {
             const lhs = a.exprType(f.lhs);
-            container = lhs.asType() orelse lhs.ty;
+            container = lhs.asType() orelse if (lhs.ty != .unknown) lhs.ty else null;
         },
         else => {},
     };
