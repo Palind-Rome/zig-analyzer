@@ -5945,6 +5945,11 @@ test "@min and @max infer mixed vector operand types like the compiler" {
         \\    const reject_u64_f16_scalar = @min(u64s, f16s);
         \\    const max_u64_f16_scalar = @max(u64s, f16s);
         \\    const min_known_vec_int_float = @min(@as(@Vector(2, u64), .{ 2048, 1 }), f16v);
+        \\    const wide_element = @min(@as(@Vector(2, u64), .{ u64s, 1 }), f16v);
+        \\    const narrow_element = @min(@as(@Vector(2, u8), .{ u8s, 1 }), f16v);
+        \\    const vector_scalar = @min(f16v, 5);
+        \\    const different_lengths = @max(f32v, @as(@Vector(3, f32), @splat(1)));
+        \\    _ = .{ wide_element, narrow_element, vector_scalar, different_lengths };
         \\    const min_u8_f16 = @min(u8v, f16v);
         \\    const reject_u64_f16 = @min(u64v, f16v);
         \\    const max_u64_f16 = @max(u64v, f16v);
@@ -5960,6 +5965,10 @@ test "@min and @max infer mixed vector operand types like the compiler" {
         .{ "reject_u64_f16_scalar", "unknown" },
         .{ "max_u64_f16_scalar", "unknown" },
         .{ "min_known_vec_int_float", "@Vector(2, f16)" },
+        .{ "wide_element", "unknown" },
+        .{ "narrow_element", "@Vector(2, f16)" },
+        .{ "vector_scalar", "unknown" },
+        .{ "different_lengths", "unknown" },
         .{ "min_u8_f16", "@Vector(2, f16)" },
         .{ "reject_u64_f16", "unknown" },
         .{ "max_u64_f16", "unknown" },
