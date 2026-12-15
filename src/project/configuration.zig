@@ -90,7 +90,14 @@ fn validate(arena: Allocator, c: *const Configuration) (InvalidError || Allocato
         var i: usize = @backingInt(s.extended);
         switch (try k.unionAt(&i, StepUnion, Configuration.Step.Flags)) {
             .top_level => |t| try k.string(t.description),
-            .compile => |comp| try modules.put(arena, @backingInt(comp.root_module), {}),
+            .compile => |comp| {
+                try modules.put(arena, @backingInt(comp.root_module), {});
+                if (comp.zig_lib_dir.value) |lp| try k.lazyPath(lp);
+                switch (comp.test_runner.u) {
+                    .default => {},
+                    .simple, .server => |lp| try k.lazyPath(lp),
+                }
+            },
             .run => |run| for (run.args.slice) |arg| {
                 _ = try k.data(@backingInt(arg), Configuration.Step.Run.Arg);
             },
@@ -109,6 +116,13 @@ fn validate(arena: Allocator, c: *const Configuration) (InvalidError || Allocato
         }
         if (m.root_source_file.unwrap()) |lp| try k.lazyPath(lp);
         if (m.resolved_target.unwrap()) |rt| try k.resolvedTarget(rt);
+        for (0..m.link_objects.len) |li| switch (m.link_objects.get(c.extra, li)) {
+            .other_step => |step| {
+                if (@backingInt(step) >= c.steps.len) return error.InvalidBuildGraph;
+                if (step.ptr(c).extended.tag(c) != .compile) return error.InvalidBuildGraph;
+            },
+            else => {},
+        };
     }
     for (c.path_deps) |*dep| {
         if (!valid(Configuration.PathDep, dep.*)) return error.InvalidBuildGraph;
@@ -888,6 +902,113 @@ fn writeTestGraph(dir: Io.Dir, sub_path: []const u8, corrupt: ?TestCorruption, p
     try dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = bytes });
 }
 
+const CompileGraphCorruption = enum { zig_lib_dir, test_runner_simple, test_runner_server, link_object_step, link_object_tag };
+
+fn addCompileGraphStep(
+    wip: *Configuration.Wip,
+    link: ?Configuration.Module.LinkObject,
+    kind: Configuration.Step.Compile.Kind,
+    zig_lib_dir: ?Configuration.LazyPath.Index,
+    test_runner: Configuration.Step.Compile.TestRunner,
+) !void {
+    const imports = try wip.addExtra(Configuration.ImportTable, .{
+        .imports = .{ .mal = std.MultiArrayList(Configuration.ImportTable.Import).empty },
+    });
+    var links: [1]Configuration.Module.LinkObject = undefined;
+    var flags: Configuration.Module.Flags = std.mem.zeroInit(Configuration.Module.Flags, .{});
+    if (link) |l| {
+        links[0] = l;
+        flags.link_objects = true;
+    }
+    const link_data: ?*const anyopaque = if (link != null) @ptrCast(&links) else null;
+    const module: Configuration.Module = std.mem.zeroInit(Configuration.Module, .{
+        .flags = flags,
+        .import_table = imports,
+        .root_source_file = .none,
+        .resolved_target = .none,
+        .link_objects = .{ .data = link_data, .len = @as(usize, if (link != null) 1 else 0) },
+    });
+    const module_index = try wip.addExtra(Configuration.Module, module);
+    const expect_errors: Configuration.Step.Compile.ExpectErrors = .{ .none = {} };
+    var flags3: Configuration.Step.Compile.Flags3 = std.mem.zeroInit(Configuration.Step.Compile.Flags3, .{ .kind = kind });
+    flags3.zig_lib_dir = zig_lib_dir != null;
+    flags3.test_runner = std.meta.activeTag(test_runner);
+    const compile: Configuration.Step.Compile = std.mem.zeroInit(Configuration.Step.Compile, .{
+        .flags = std.mem.zeroInit(Configuration.Step.Compile.Flags, .{ .tag = .compile }),
+        .flags3 = flags3,
+        .flags4 = std.mem.zeroInit(Configuration.Step.Compile.Flags4, .{ .expect_errors = .none }),
+        .root_module = module_index,
+        .expect_errors = .{ .u = expect_errors },
+        .test_runner = .{ .u = test_runner },
+        .zig_lib_dir = .{ .value = zig_lib_dir },
+    });
+    const extended = try wip.addExtraErased(Configuration.Step.Compile, compile);
+    const no_deps = try wip.addExtra(Configuration.Deps, .{ .steps = .{ .slice = &.{} } });
+    try wip.steps.append(wip.gpa, .{
+        .name = try wip.addString("compile"),
+        .owner = .root,
+        .deps = no_deps,
+        .max_rss = .none,
+        .extended = @fromBackingInt(extended),
+    });
+}
+
+fn writeCompileGraph(dir: Io.Dir, sub_path: []const u8, corrupt: ?CompileGraphCorruption) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var wip: Configuration.Wip = .init(gpa);
+    const invalid_index: u32 = 0xffffff;
+    const invalid_path: Configuration.LazyPath.Index = @fromBackingInt(invalid_index);
+    const zig_lib_dir: Configuration.LazyPath.Index = if (corrupt == .zig_lib_dir)
+        invalid_path
+    else
+        @fromBackingInt(try wip.addExtraErased(Configuration.LazyPath.Relative, .{
+            .flags = .{ .tag = .relative, .base = .build_root },
+            .sub_path = try wip.addString("lib"),
+        }));
+    const valid_runner: Configuration.LazyPath.Index = @fromBackingInt(try wip.addExtraErased(Configuration.LazyPath.Relative, .{
+        .flags = .{ .tag = .relative, .base = .build_root },
+        .sub_path = try wip.addString("test_runner.zig"),
+    }));
+
+    try addCompileGraphStep(&wip, null, .exe, null, .{ .default = {} });
+    const check_step: u32 = 3;
+    const link: Configuration.Module.LinkObject = switch (corrupt orelse .zig_lib_dir) {
+        .link_object_step => .{ .other_step = @fromBackingInt(invalid_index) },
+        .link_object_tag => .{ .other_step = @fromBackingInt(check_step) },
+        else => .{ .other_step = @fromBackingInt(0) },
+    };
+    try addCompileGraphStep(
+        &wip,
+        link,
+        .@"test",
+        zig_lib_dir,
+        .{ .simple = if (corrupt == .test_runner_simple) invalid_path else valid_runner },
+    );
+    try addCompileGraphStep(
+        &wip,
+        null,
+        .@"test",
+        null,
+        .{ .server = if (corrupt == .test_runner_server) invalid_path else valid_runner },
+    );
+    const top = try wip.addExtraErased(Configuration.Step.TopLevel, .{ .description = try wip.addString("check") });
+    const no_deps = try wip.addExtra(Configuration.Deps, .{ .steps = .{ .slice = &.{} } });
+    try wip.steps.append(gpa, .{
+        .name = try wip.addString("check"),
+        .owner = .root,
+        .deps = no_deps,
+        .max_rss = .none,
+        .extended = @fromBackingInt(top),
+    });
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try wip.write(&out.writer, .{ .default_step = @fromBackingInt(check_step), .generated_files_len = 0, .poisoned = false });
+    try dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = out.writer.buffered() });
+}
+
 test "load: a malformed build graph is an error, not a crash" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -923,6 +1044,31 @@ test "load: a malformed build graph is an error, not a crash" {
         .{ .region = .extra, .index = 4, .value = 0xffffff },
     }) |corrupt| {
         try writeTestGraph(tmp.dir, "bad", corrupt, false);
+        try std.testing.expectError(error.InvalidBuildGraph, load(gpa, io, root, "bad", &env));
+    }
+}
+
+test "load: compile-step lazy paths and linked objects are validated" {
+    // Bad lazy path indices and step references in compile steps and modules
+    // reached convert instead of returning an invalid build graph.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const env: ZigEnv = .{ .arena = .{}, .zig_exe = "zig", .lib_dir = root, .std_dir = root, .global_cache_dir = root, .version = "0.17.0" };
+
+    try writeCompileGraph(tmp.dir, "good", null);
+    var model = try load(gpa, io, root, "good", &env);
+    defer model.deinit(gpa);
+    const expected_runner = try std.fs.path.resolveAlloc(gpa, &.{ root, "test_runner.zig" });
+    defer gpa.free(expected_runner);
+    try std.testing.expectEqualStrings(expected_runner, model.steps[1].kind.compile.root.test_runner);
+    try std.testing.expectEqualStrings(expected_runner, model.steps[2].kind.compile.root.test_runner);
+
+    for ([_]CompileGraphCorruption{ .zig_lib_dir, .test_runner_simple, .test_runner_server, .link_object_step, .link_object_tag }) |corrupt| {
+        try writeCompileGraph(tmp.dir, "bad", corrupt);
         try std.testing.expectError(error.InvalidBuildGraph, load(gpa, io, root, "bad", &env));
     }
 }
