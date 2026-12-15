@@ -99,11 +99,15 @@ invalid file, and a failed download are silent; the server keeps working.
 | Client | Version source | When | State | Opt-out |
 | --- | --- | --- | --- | --- |
 | VS Code | `initializeResult.serverInfo.version` | at most once a day, after the server starts | `globalState` remembers the last check and the last reported tag | `zig-analyzer.server.checkUpdates: false` |
-| Neovim | `client.server_info.version`, else the installed release's directory name | about 5 seconds after the first client attaches; once per session | the session remembers the reported tags | `setup({ check_updates = false })` |
+| Neovim | `client.server_info.version` or, only when no client is available, the installed release's directory name | about 5 seconds after the first client attaches; once per session | the session remembers the reported tags | `setup({ check_updates = false })` |
 | Vim | `--version` of the command the plugin starts | about 5 seconds after startup or the first Zig buffer; once per session | the session remembers the reported tags | `let g:zig_analyzer_check_updates = 0` |
 
 A tag is reported once; a newer release is reported again. `:ZigAnalyzer checkUpdates` (Neovim and
 Vim) checks on demand and reports even a tag that was reported before.
+
+When a Neovim client has no server version, the manual check reports that the server is
+still starting (`starting`) or, after initialization, that the server reports no version
+(`no version`). Both cases skip the metadata download.
 
 ### Messages
 
