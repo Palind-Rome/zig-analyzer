@@ -264,7 +264,7 @@ fn writeBlock(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: Typ
     w.print("```zig\n{s}\n```", .{code}) catch return error.OutOfMemory;
     var at = a;
     at.seeded = seeded;
-    if (opts.layout) try writeLayout(w, r, at, def, tv, e);
+    const layout_seed = if (opts.layout) try writeLayout(w, r, at, def, tv, e) else null;
     if (opts.fqn) if (def) |d| switch (d) {
         .item => |it| if (try render.declName(r, r.arena, it.file, it.item, defInstance(at, e))) |name|
             w.print("\n\nfqn: `{s}`", .{name}) catch return error.OutOfMemory,
@@ -272,7 +272,7 @@ fn writeBlock(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: Typ
     };
     try writeErrors(w, r, def, tv);
     if (embed) |x| writeEmbedded(w, r.ctx.db.env.vfs.shownPath(opts.roots, r.ctx.db.env.vfs.path(x.file)), x.text) catch return error.OutOfMemory;
-    if (seeded) |s| {
+    if (seeded orelse layout_seed) |s| {
         w.writeAll("\n\n") catch return error.OutOfMemory;
         if (located) if (try r.location(def.?)) |loc| {
             w.writeAll("at ") catch return error.OutOfMemory;
@@ -344,19 +344,19 @@ fn defInstance(a: context.At, e: ?Body.ExprId) ?Index {
 
 /// The size and alignment of the type `tv` when it is the value of a type, and the byte offset of
 /// the struct field that `def` and `e` name, when the layout is fully known
-fn writeLayout(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: TypedValue, e: ?Body.ExprId) resolve.Error!void {
+fn writeLayout(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: TypedValue, e: ?Body.ExprId) resolve.Error!?seed.Seed {
     if (tv.asType()) |t| if (!isNamespace(r, t)) if (try eval.typeLayout(r, t)) |l|
         w.print("\n\nsize: {d} · align: {d}", .{ l.size, l.alignment }) catch return error.OutOfMemory;
-    const d = def orelse return;
+    const d = def orelse return null;
     const it = switch (d) {
         .item => |x| x,
-        else => return,
+        else => return null,
     };
     const tree = try r.itemTree(it.file);
     const item = tree.items[it.item];
     // Only a field has an offset, not a declaration of the container
-    if (item.kind != .field) return;
-    const name = item.name orelse return;
+    if (item.kind != .field) return null;
+    const name = item.name orelse return null;
     var at = a;
     var offset: ?u64 = null;
     if (e) |x| switch (a.body.expr(x)) {
@@ -376,7 +376,9 @@ fn writeLayout(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: Ty
         const declared = try queries.containerType(r, .{ .file = it.file, .container = item.container }, if (at.seeded) |s| s.inst else null);
         offset = try fieldOffset(r, declared, name);
     }
-    if (offset) |n| w.print("\n\noffset: {d}", .{n}) catch return error.OutOfMemory;
+    const bytes = offset orelse return null;
+    w.print("\n\noffset: {d}", .{bytes}) catch return error.OutOfMemory;
+    return at.seeded;
 }
 
 /// A file is a struct type, but a module is not a value with a size to show

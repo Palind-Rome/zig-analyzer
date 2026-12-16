@@ -11599,7 +11599,6 @@ test "hover shows the offset of a field in a generic container instance" {
         .{ "p.second", "offset: 0" },
         .{ "ptr.first", "offset: 4" },
         .{ "ptr.second", "offset: 0" },
-        .{ "pair.first", "offset: 4" },
         .{ "pair.second", "offset: 0" },
     };
     for (cases) |c| {
@@ -11607,6 +11606,13 @@ test "hover shows the offset of a field in a generic container instance" {
         const info = try hover.hover(&r, file, @intCast(std.mem.indexOf(u8, text, needle).? + needle.len - 1), &.{}, .count) orelse return error.NoHover;
         try testing.expectEqualStrings(c[1], layoutLine(info.text, "offset: ") orelse "");
     }
+
+    const first: u32 = @intCast(std.mem.indexOf(u8, text, "pair.first").? + "pair.".len);
+    const with_layout = try hover.hoverWith(&r, file, first, .{}) orelse return error.NoHover;
+    const signature = "```zig\nfirst: u8\n```";
+    try testing.expectEqualStrings(signature ++ "\n\noffset: 4\n\ninferred from the call at main.zig:10", with_layout.text);
+    const without_layout = try hover.hoverWith(&r, file, first, .{ .layout = false }) orelse return error.NoHover;
+    try testing.expectEqualStrings(signature, without_layout.text);
 }
 
 test "hover layout follows a 32-bit target" {
