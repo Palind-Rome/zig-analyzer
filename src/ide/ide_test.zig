@@ -11541,6 +11541,31 @@ test "hover shows the offset of a struct field" {
     }
 }
 
+test "hover shows the offset of a field declared in another target branch" {
+    const text =
+        \\const os: enum { linux, windows } = .linux;
+        \\const linux = struct { pub const State = struct { fd: u32 }; };
+        \\const windows = struct { pub const State = extern struct { flags: u32, handle: u32 }; };
+        \\const platform = if (os == .windows) windows else linux;
+        \\const Terminal = struct { state: platform.State };
+        \\fn use(t: *Terminal) void {
+        \\    _ = t.state.handle;
+        \\}
+        \\
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    try w.setTarget(try targetOf("x86_64-linux-musl"));
+    const file = (try w.add("/p/main.zig", text)).file;
+    var ctx = w.db.beginRead(w.arena.allocator());
+    defer ctx.end();
+    var r = resolver(&w, &ctx);
+    const at = std.mem.indexOf(u8, text, "handle;").?;
+    const info = try hover.hover(&r, file, @intCast(at), &.{}, .count) orelse return error.NoHover;
+    try testing.expectEqualStrings("offset: 4", layoutLine(info.text, "offset: ") orelse "");
+}
+
 test "hover shows the offset of a field in a generic container instance" {
     const text =
         \\fn Pair(comptime T: type) type {
@@ -11555,6 +11580,7 @@ test "hover shows the offset of a field in a generic container instance" {
         \\    examine(u32, p);
         \\}
         \\fn examine(comptime T: type, pair: Pair(T)) void {
+        \\    _ = pair.first;
         \\    _ = pair.second;
         \\}
         \\
@@ -11573,6 +11599,7 @@ test "hover shows the offset of a field in a generic container instance" {
         .{ "p.second", "offset: 0" },
         .{ "ptr.first", "offset: 4" },
         .{ "ptr.second", "offset: 0" },
+        .{ "pair.first", "offset: 4" },
         .{ "pair.second", "offset: 0" },
     };
     for (cases) |c| {

@@ -357,22 +357,26 @@ fn writeLayout(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: Ty
     // Only a field has an offset, not a declaration of the container
     if (item.kind != .field) return;
     const name = item.name orelse return;
-    // The field's container: the type of the value on the left of the access, or the container
-    // the field is declared in
-    var container: ?Index = null;
+    var at = a;
+    var offset: ?u64 = null;
     if (e) |x| switch (a.body.expr(x)) {
         .field_access => |f| {
-            const lhs = a.exprType(f.lhs);
-            container = lhs.asType() orelse switch (lhs.ty) {
-                .unknown, .type_type => null,
-                else => lhs.ty,
-            };
+            // A field with a fixed type can still move between generic instances.
+            if (at.seeded == null and seed.wanted(a.ip, a.exprType(f.lhs))) {
+                var refiner = try seed.Refiner.init(r, a.file, a.item, a.node.offset, a.body, a.res);
+                at.seeded = try refiner.at(a.rel, .{ .expr = f.lhs });
+            }
+            const lhs = at.exprType(f.lhs);
+            offset = try fieldOffset(r, lhs.asType() orelse lhs.ty, name);
         },
         else => {},
     };
-    if (container == null) container = try queries.containerType(r, .{ .file = it.file, .container = item.container }, if (a.seeded) |s| s.inst else null);
-    if (try fieldOffset(r, container, name)) |offset|
-        w.print("\n\noffset: {d}", .{offset}) catch return error.OutOfMemory;
+    // A field resolved in another target branch can be absent from the inferred type.
+    if (offset == null) {
+        const declared = try queries.containerType(r, .{ .file = it.file, .container = item.container }, if (at.seeded) |s| s.inst else null);
+        offset = try fieldOffset(r, declared, name);
+    }
+    if (offset) |n| w.print("\n\noffset: {d}", .{n}) catch return error.OutOfMemory;
 }
 
 /// A file is a struct type, but a module is not a value with a size to show
