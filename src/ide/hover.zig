@@ -262,15 +262,17 @@ fn writeBlock(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: Typ
     else
         try render.exprAlloc(r, tv);
     w.print("```zig\n{s}\n```", .{code}) catch return error.OutOfMemory;
-    if (opts.layout) try writeLayout(w, r, a, def, tv, e);
+    var at = a;
+    at.seeded = seeded;
+    const layout_seed = if (opts.layout) try writeLayout(w, r, at, def, tv, e) else null;
     if (opts.fqn) if (def) |d| switch (d) {
-        .item => |it| if (try render.declName(r, r.arena, it.file, it.item, defInstance(a, e, seeded))) |name|
+        .item => |it| if (try render.declName(r, r.arena, it.file, it.item, defInstance(at, e))) |name|
             w.print("\n\nfqn: `{s}`", .{name}) catch return error.OutOfMemory,
         else => {},
     };
     try writeErrors(w, r, def, tv);
     if (embed) |x| writeEmbedded(w, r.ctx.db.env.vfs.shownPath(opts.roots, r.ctx.db.env.vfs.path(x.file)), x.text) catch return error.OutOfMemory;
-    if (seeded) |s| {
+    if (seeded orelse layout_seed) |s| {
         w.writeAll("\n\n") catch return error.OutOfMemory;
         if (located) if (try r.location(def.?)) |loc| {
             w.writeAll("at ") catch return error.OutOfMemory;
@@ -320,14 +322,11 @@ fn writeErrors(w: *std.Io.Writer, r: *Resolver, def: ?Def, tv: TypedValue) resol
 
 /// The instance of the container that declares the definition shown at `e`, when it is known: the
 /// container type of a member access (`Gen(u16).Inner`, also through pointers and optionals), or
-/// the call-site instance that the hover is inferred under (`seeded`)
-fn defInstance(a: context.At, e: ?Body.ExprId, seeded: ?seed.Seed) ?Index {
+/// the call-site instance that the hover is inferred under (`a.seeded`)
+fn defInstance(a: context.At, e: ?Body.ExprId) ?Index {
     if (e) |x| switch (a.body.expr(x)) {
         .field_access => |fa| {
-            // The type of the left-hand side under the instance the hover is inferred under
-            var at = a;
-            at.seeded = seeded;
-            const tv = at.exprType(fa.lhs);
+            const tv = a.exprType(fa.lhs);
             var t = tv.asType() orelse tv.ty;
             while (true) {
                 t = switch (a.ip.key(t)) {
@@ -340,34 +339,46 @@ fn defInstance(a: context.At, e: ?Body.ExprId, seeded: ?seed.Seed) ?Index {
         },
         else => {},
     };
-    return if (seeded) |s| s.inst else null;
+    return if (a.seeded) |s| s.inst else null;
 }
 
 /// The size and alignment of the type `tv` when it is the value of a type, and the byte offset of
 /// the struct field that `def` and `e` name, when the layout is fully known
-fn writeLayout(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: TypedValue, e: ?Body.ExprId) resolve.Error!void {
+fn writeLayout(w: *std.Io.Writer, r: *Resolver, a: context.At, def: ?Def, tv: TypedValue, e: ?Body.ExprId) resolve.Error!?seed.Seed {
     if (tv.asType()) |t| if (!isNamespace(r, t)) if (try eval.typeLayout(r, t)) |l|
         w.print("\n\nsize: {d} · align: {d}", .{ l.size, l.alignment }) catch return error.OutOfMemory;
-    const d = def orelse return;
+    const d = def orelse return null;
     const it = switch (d) {
         .item => |x| x,
-        else => return,
+        else => return null,
     };
     const tree = try r.itemTree(it.file);
     const item = tree.items[it.item];
     // Only a field has an offset, not a declaration of the container
-    if (item.kind != .field) return;
-    const name = item.name orelse return;
-    // The field's container: the type of the value on the left of the access, or the container
-    // the field is declared in
-    var container: ?Index = null;
+    if (item.kind != .field) return null;
+    const name = item.name orelse return null;
+    var at = a;
+    var offset: ?u64 = null;
     if (e) |x| switch (a.body.expr(x)) {
-        .field_access => |f| container = a.exprType(f.lhs).asType(),
+        .field_access => |f| {
+            // A field with a fixed type can still move between generic instances.
+            if (at.seeded == null and seed.wanted(a.ip, a.exprType(f.lhs))) {
+                var refiner = try seed.Refiner.init(r, a.file, a.item, a.node.offset, a.body, a.res);
+                at.seeded = try refiner.at(a.rel, .{ .expr = f.lhs });
+            }
+            const lhs = at.exprType(f.lhs);
+            offset = try fieldOffset(r, lhs.asType() orelse lhs.ty, name);
+        },
         else => {},
     };
-    if (container == null) container = try queries.containerType(r, .{ .file = it.file, .container = item.container }, if (a.seeded) |s| s.inst else null);
-    if (try fieldOffset(r, container, name)) |offset|
-        w.print("\n\noffset: {d}", .{offset}) catch return error.OutOfMemory;
+    // A field resolved in another target branch can be absent from the inferred type.
+    if (offset == null) {
+        const declared = try queries.containerType(r, .{ .file = it.file, .container = item.container }, if (at.seeded) |s| s.inst else null);
+        offset = try fieldOffset(r, declared, name);
+    }
+    const bytes = offset orelse return null;
+    w.print("\n\noffset: {d}", .{bytes}) catch return error.OutOfMemory;
+    return at.seeded;
 }
 
 /// A file is a struct type, but a module is not a value with a size to show
