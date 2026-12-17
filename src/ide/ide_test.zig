@@ -4478,6 +4478,145 @@ test "completion: quoted error names after `error.@` and inside `error.@\"...\"`
     try testing.expectEqualStrings("Bad Worse", labels);
 }
 
+const ExpectedFieldCompletion = struct {
+    label: []const u8,
+    detail: []const u8,
+    annotation: []const u8,
+};
+
+fn expectFieldCompletions(text: []const u8, expected: []const ExpectedFieldCompletion) !void {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const f = try w.fixture(text);
+    var ctx = w.db.beginRead(w.arena.allocator());
+    defer ctx.end();
+    var r = resolver(&w, &ctx);
+    const at = f.cursor.?;
+    const items = (try completion.complete(&r, at.file, at.offset, .{ .auto_import = false })).items;
+    for (expected) |e| {
+        const item = for (items) |it| {
+            if (std.mem.eql(u8, it.label, e.label)) break it;
+        } else {
+            std.debug.print("missing `{s}`\n", .{e.label});
+            return error.MissingCompletion;
+        };
+        try testing.expectEqualStrings(e.detail, item.detail orelse return error.MissingDetail);
+        try testing.expectEqualStrings(e.annotation, item.type_annotation orelse return error.MissingTypeAnnotation);
+    }
+}
+
+test "field completions annotate types and source default values" {
+    const decls =
+        \\pub const S = struct {
+        \\    a: usize,
+        \\    b: usize = 123,
+        \\    c: usize =
+        \\        100 +
+        \\        23,
+        \\};
+        \\
+    ;
+    const fixture_decls = "//- /p/main.zig module:app\n" ++ decls;
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    const s = S{ .a = 456, .<|> };
+        \\    _ = s;
+        \\}
+        \\
+    , &.{
+        .{ .label = "b", .detail = "usize = 123", .annotation = ": usize = 123" },
+        .{ .label = "c", .detail = "usize = 100 + 23", .annotation = ": usize = 100 + 23" },
+    });
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    var s: S = undefined;
+        \\    _ = s.<|>;
+        \\}
+        \\
+    , &.{
+        .{ .label = "a", .detail = "usize", .annotation = ": usize" },
+        .{ .label = "b", .detail = "usize = 123", .annotation = ": usize = 123" },
+        .{ .label = "c", .detail = "usize = 100 + 23", .annotation = ": usize = 100 + 23" },
+    });
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    var s: S = undefined;
+        \\    _ = s<|>;
+        \\}
+        \\
+    , &.{
+        .{ .label = "s.a", .detail = "usize", .annotation = ": usize" },
+        .{ .label = "s.b", .detail = "usize = 123", .annotation = ": usize = 123" },
+        .{ .label = "s.c", .detail = "usize = 100 + 23", .annotation = ": usize = 100 + 23" },
+    });
+    try expectFieldCompletions(
+        \\//- /p/main.zig module:app
+        \\const lib = @import("lib.zig");
+        \\fn f() void {
+        \\    const s = lib.S{ .<|> };
+        \\    _ = s;
+        \\}
+        \\//- /p/lib.zig in:app
+        \\pub const S = struct {
+        \\    a: usize,
+        \\    b: usize = 123,
+        \\};
+        \\
+    , &.{
+        .{ .label = "a", .detail = "usize", .annotation = ": usize" },
+        .{ .label = "b", .detail = "usize = 123", .annotation = ": usize = 123" },
+    });
+    try expectFieldCompletions(
+        \\//- /p/main.zig module:app
+        \\const T = @Struct(.auto, null, &.{ "fa", "fb" }, &.{ u32, bool }, &.{ .{}, .{} });
+        \\fn f() void {
+        \\    const t: T = .{ .<|> };
+        \\    _ = t;
+        \\}
+        \\
+    , &.{
+        .{ .label = "fa", .detail = "u32", .annotation = ": u32" },
+        .{ .label = "fb", .detail = "bool", .annotation = ": bool" },
+    });
+}
+
+test "field completions do not treat union tag values as default values" {
+    const decls =
+        \\pub const U = union(enum(u8)) {
+        \\    a: u8 = 1,
+        \\};
+        \\
+    ;
+    const fixture_decls = "//- /p/main.zig module:app\n" ++ decls;
+    const expected: []const ExpectedFieldCompletion = &.{
+        .{ .label = "a", .detail = "u8", .annotation = ": u8" },
+    };
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    const u: U = .{ .<|> };
+        \\    _ = u;
+        \\}
+        \\
+    , expected);
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    var u: U = undefined;
+        \\    _ = u.<|>;
+        \\}
+        \\
+    , expected);
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    var u: U = undefined;
+        \\    _ = u<|>;
+        \\}
+        \\
+    , &.{
+        .{ .label = "u.a", .detail = "u8", .annotation = ": u8" },
+    });
+}
+
 test "completion on the name of an existing initializer field lists the fields" {
     try expectCompletions(
         \\const S = struct { alpha: u32 = 0, beta: u32 = 0 };
@@ -5971,6 +6110,41 @@ test "inlay hint options" {
             return err;
         };
     }
+}
+
+test "inlay hints: type values" {
+    const text =
+        \\fn f() void {
+        \\    const n = 123;
+        \\    const T = @TypeOf(n);
+        \\    _ = T;
+        \\    inline for (.{ u8, u16 }) |U| { _ = U; }
+        \\}
+        \\
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const file = (try w.add("/p/main.zig", text)).file;
+    try testing.expectEqualStrings(
+        \\fn f() void {
+        \\    const n: comptime_int = 123;
+        \\    const T = @TypeOf(n);
+        \\    _ = T;
+        \\    inline for (.{ u8, u16 }) |U| { _ = U; }
+        \\}
+        \\
+    , try inlaid(&w, file, text, .{ .parameters = false }));
+    try testing.expectEqualStrings(
+        \\fn f() void {
+        \\    const n: comptime_int = 123;
+        \\    const T: type = @TypeOf(n);
+        \\    _ = T;
+        \\    inline for (.{ u8, u16 }) |U: type| { _ = U; }
+        \\}
+        \\
+    , try inlaid(&w, file, text, .{ .parameters = false, .type_values = true }));
+    try testing.expectEqualStrings(text, try inlaid(&w, file, text, .{ .parameters = false, .types = false, .type_values = true }));
 }
 
 /// Inserts the hints at their positions in the source: a parameter name hint is followed by a

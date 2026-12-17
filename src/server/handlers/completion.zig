@@ -29,6 +29,15 @@ fn clientCompletionKind(listed: bool, kind: types.CompletionItemKind) types.Comp
     };
 }
 
+/// Label details of a completion item. An auto-import qualifier takes the description slot; field
+/// type annotations use it when there is no qualifier.
+fn labelDetails(supported: bool, it: za.ide.completion.Item) ?types.CompletionItemLabelDetails {
+    if (!supported) return null;
+    if (it.qualifier) |q| return .{ .description = q };
+    if (it.type_annotation) |a| return .{ .description = a };
+    return null;
+}
+
 pub fn completion(server: *Server, r: *Resolver, arena: Allocator, params: types.CompletionParams) HandlerError!types.ResultType("textDocument/completion") {
     const file = try server.lookupFile(arena, params.textDocument.uri) orelse return null;
     if (try r.ctx.get(FileText, file) == null) return null;
@@ -50,11 +59,13 @@ pub fn completion(server: *Server, r: *Resolver, arena: Allocator, params: types
     const max_auto_imports, const snippets, const placeholders = .{ config.completion_max_auto_imports, config.completion_snippets, config.completion_argument_placeholders };
     const call_snippets = config.completion_call_snippets;
     const import_options = server.importOptionsFor(file);
-    // `/` and `"` are trigger characters for paths; typed elsewhere they start no name
-    const path_trigger = blk: {
-        const c = params.context orelse break :blk false;
-        const t = c.triggerCharacter orelse break :blk false;
-        break :blk c.triggerKind == .TriggerCharacter and (std.mem.eql(u8, t, "/") or std.mem.eql(u8, t, "\""));
+    // `/` and `"` are trigger characters for paths, `:` for labels; typed elsewhere they start
+    // no name
+    const path_trigger, const label_trigger = blk: {
+        const c = params.context orelse break :blk .{ false, false };
+        const t = c.triggerCharacter orelse break :blk .{ false, false };
+        if (c.triggerKind != .TriggerCharacter) break :blk .{ false, false };
+        break :blk .{ std.mem.eql(u8, t, "/") or std.mem.eql(u8, t, "\""), std.mem.eql(u8, t, ":") };
     };
     const result = try ide.completion.complete(r, file, offset, .{
         .auto_import = auto_import and imports_ready,
@@ -65,6 +76,7 @@ pub fn completion(server: *Server, r: *Resolver, arena: Allocator, params: types
         .call_snippets = call_snippets,
         .argument_placeholders = placeholders,
         .paths_only = path_trigger,
+        .labels_only = label_trigger,
     });
     const imports_waiting = auto_import and !imports_ready and result.import_position;
     if (imports_waiting) {
@@ -101,7 +113,7 @@ pub fn completion(server: *Server, r: *Resolver, arena: Allocator, params: types
             .filterText = it.filter,
             .sortText = it.sort,
             .data = if (it.target) |t| try completionData(r, arena, file, t) else null,
-            .labelDetails = if (it.qualifier) |q| .{ .description = q } else null,
+            .labelDetails = labelDetails(server.caps.label_details_support, it),
         };
         // A replaced range ends at the end of the word (or path) at the cursor; inserting replaces
         // only up to the cursor. Clients that support both ranges apply the one the user chose;

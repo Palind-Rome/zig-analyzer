@@ -243,6 +243,7 @@
     .@"config.options.diagnostics_inactive_code" = "Marquer comme inactif le code que la configuration de build actuelle ne compile pas.",
     .@"config.options.diagnostics_debounce_ms" = "Millisecondes sans modification avant l’exécution des diagnostics en direct.",
     .@"config.options.types" = "Types des variables locales non typées, des captures et des champs dans les initialiseurs.",
+    .@"config.options.type_values" = "Afficher <code>: type</code> pour les variables et captures dont la valeur est un type.",
     .@"config.options.anonymous_containers" = "Afficher aussi les types qui ont un conteneur anonyme.",
     .@"config.options.parameters" = "Noms des paramètres aux arguments d’appel, et aux arguments des builtins comme <code>@memcpy</code>.",
     .@"config.options.exclude_single_argument" = "Pas de noms de paramètres pour les appels à un seul argument.",

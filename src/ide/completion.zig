@@ -72,6 +72,9 @@ pub const Options = struct {
     /// elsewhere: completion triggered by `/` or `"`, which outside such a string are a division,
     /// a comment, or the quotes of another string
     paths_only: bool = false,
+    /// Complete only labels after `break :` or `continue :`, with no items elsewhere: completion
+    /// triggered by `:`, which outside that position is part of a type or another construct
+    labels_only: bool = false,
 };
 
 pub const Result = struct {
@@ -87,8 +90,10 @@ pub const Item = struct {
     kind: Kind,
     /// Doc comment
     doc: ?[]const u8 = null,
-    /// Type
+    /// Additional detail shown with the item
     detail: ?[]const u8 = null,
+    /// Type annotation shown with the label, including a field's default value
+    type_annotation: ?[]const u8 = null,
     /// Range to replace (byte offsets in the file; the inserted text is `label`, or `snippet` when
     /// there is one); when null, the client determines it by word. It ends at the end of the word
     /// (for paths, of the string content) after the cursor; inserting instead of replacing ends at
@@ -136,6 +141,7 @@ pub fn complete(r: *Resolver, file: FileId, offset: u32, options: Options) resol
     var owner: imports.Owner = .unknown;
     const visible = try completeVisible(r, file, offset, &owner, options.paths_only);
     if (options.paths_only and visible.context != .path) return .{ .items = &.{} };
+    if (options.labels_only and visible.context != .label) return .{ .items = &.{} };
     const base = visible.items;
     // Auto-import and snippets only in Zig source files: inserting an import declaration or code
     // into a `.zon` or similar file would break it
@@ -947,6 +953,49 @@ fn kindOf(symbol: symbol_kind.Symbol) Item.Kind {
     };
 }
 
+/// Detail and label annotation of a field completion
+const FieldText = struct {
+    detail: ?[]const u8 = null,
+    annotation: ?[]const u8 = null,
+};
+
+/// Text of a field completion: the type and, when the declaration has one, the source of its
+/// default value. The annotation uses the leading colon of a field declaration.
+fn fieldText(r: *Resolver, ty: Index, default_node: ?SyntaxNode) resolve.Error!FieldText {
+    const type_text = if (ty != .unknown) try render.typeAlloc(r, ty) else null;
+    const default_text = if (default_node) |node| try ast.collapsedAlloc(r.arena, node) else null;
+    if (type_text) |t| {
+        if (default_text) |d| return .{
+            .detail = try std.fmt.allocPrint(r.arena, "{s} = {s}", .{ t, d }),
+            .annotation = try std.fmt.allocPrint(r.arena, ": {s} = {s}", .{ t, d }),
+        };
+        return .{ .detail = t, .annotation = try std.fmt.allocPrint(r.arena, ": {s}", .{t}) };
+    }
+    if (default_text) |d| {
+        const text = try std.fmt.allocPrint(r.arena, "= {s}", .{d});
+        return .{ .detail = text, .annotation = text };
+    }
+    return .{};
+}
+
+/// The default value node of a struct field declaration; in an enum or union field the
+/// expression after `=` is a tag value
+fn fieldDefaultNode(r: *Resolver, file: FileId, item: u32) resolve.Error!?SyntaxNode {
+    const tree = try r.itemTree(file);
+    switch (tree.containers[tree.items[item].container].kind) {
+        .file, .@"struct" => {},
+        else => return null,
+    }
+    const node = try r.itemNode(file, item) orelse return null;
+    const field = ast.cast(ast.ContainerField, node) orelse return null;
+    return field.defaultValue();
+}
+
+/// Text of the completion of a field declared in source
+fn sourceFieldText(r: *Resolver, ty: Index, file: FileId, item: u32) resolve.Error!FieldText {
+    return fieldText(r, ty, try fieldDefaultNode(r, file, item));
+}
+
 /// Lists members by type: declarations when the value is a type; for other values (also through a
 /// single pointer), their members (see `valueMembers`): the fields, and the functions that can be
 /// called on the value as methods (see `receives`; `mutable` tells whether the value can be
@@ -983,10 +1032,14 @@ fn typedMembers(r: *Resolver, out: *Collector, tv: TypedValue, mutable: bool, fr
     // array keeps its own members (see `valueMembers`)
     const holder = (Place{ .ty = tv.ty, .mutable = mutable }).deref(ip);
     for (try valueMembers(r, from, holder.ty)) |m| switch (m.what) {
-        .typed => |ty| try out.add(.{ .label = m.name, .kind = .field, .detail = if (ty != .unknown) try render.typeAlloc(r, ty) else null }),
+        .typed => |ty| {
+            const text = try fieldText(r, ty, null);
+            try out.add(.{ .label = m.name, .kind = .field, .detail = text.detail, .type_annotation = text.annotation });
+        },
         .field => |f| {
             const ty = (try declType(r, f)).ty;
-            try out.add(.{ .label = m.name, .kind = .field, .doc = m.doc, .detail = if (ty != .unknown) try render.typeAlloc(r, ty) else null });
+            const text = try sourceFieldText(r, ty, f.file, f.item);
+            try out.add(.{ .label = m.name, .kind = .field, .doc = m.doc, .detail = text.detail, .type_annotation = text.annotation });
         },
         .method => |f| {
             const ftv = try declType(r, f);
@@ -1515,12 +1568,16 @@ const MemberSearch = struct {
         var item: Item = .{ .label = "", .kind = .field, .doc = p.leaf.doc, .replace = name.range, .score = p.score };
         switch (p.leaf.what) {
             .typed => |t| {
-                item.detail = if (t != .unknown) try render.typeAlloc(r, t) else null;
+                const text = try fieldText(r, t, null);
+                item.detail = text.detail;
+                item.type_annotation = text.annotation;
                 item.origin = .{ .value = .{ .ty = t } };
             },
             .field => |f| {
                 const t = (try declType(r, f)).ty;
-                item.detail = if (t != .unknown) try render.typeAlloc(r, t) else null;
+                const text = try sourceFieldText(r, t, f.file, f.item);
+                item.detail = text.detail;
+                item.type_annotation = text.annotation;
                 item.origin = .{ .value = .{ .ty = t } };
             },
             .method => |f| {
@@ -2631,7 +2688,8 @@ fn initFields(r: *Resolver, out: *Collector, t: Index, given: []const Body.Field
     if (ip.key(t) == .reified_type) {
         outer: for (try eval.fieldNames(r, t)) |f| {
             for (given) |g| if (g.name) |n| if (std.mem.eql(u8, n, f.name)) continue :outer;
-            try out.add(.{ .label = f.name, .kind = .field, .detail = if (f.ty != .unknown) try render.typeAlloc(r, f.ty) else null });
+            const text = try fieldText(r, f.ty, null);
+            try out.add(.{ .label = f.name, .kind = .field, .detail = text.detail, .type_annotation = text.annotation });
         }
         return;
     }
@@ -2643,7 +2701,8 @@ fn initFields(r: *Resolver, out: *Collector, t: Index, given: []const Body.Field
         const name = it.name orelse continue;
         for (given) |g| if (g.name) |n| if (std.mem.eql(u8, n, name)) continue :outer;
         const fty = (try r.ctx.get(queries.DeclType, .{ .owner = .{ .file = ns.file, .item = it.ast_id }, .inst = queries.instOfType(ip, t) })).ty;
-        try out.add(.{ .label = name, .kind = .field, .doc = it.doc, .detail = if (fty != .unknown) try render.typeAlloc(r, fty) else null });
+        const text = try sourceFieldText(r, fty, ns.file, m);
+        try out.add(.{ .label = name, .kind = .field, .doc = it.doc, .detail = text.detail, .type_annotation = text.annotation });
     }
 }
 

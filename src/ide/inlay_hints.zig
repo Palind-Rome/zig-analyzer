@@ -25,6 +25,9 @@ pub const Hint = struct {
 /// The `inlay_hints.*` configuration
 pub const Options = struct {
     types: bool = true,
+    /// `: type` for local variables and captures whose value is a type; likewise not shown when
+    /// `types` is off
+    type_values: bool = false,
     /// Types of captures (`|x|`, `|*p|`, `|v, i|`, `|err|`); likewise not shown when `types` is off
     capture_types: bool = true,
     /// Field types after the field names in initializers
@@ -85,8 +88,8 @@ fn bodyHints(r: *Resolver, a: context.At, start: u32, end: u32, opts: Options, o
         // instance is used only for unknown types
         const abstract = a.res.bindings[i];
         const tv = if (abstract.ty == .unknown) a.bindingType(@fromBackingInt(@as(u32, @intCast(i)))) else abstract;
-        // No hints for unknown types or for constants whose value is a type (`const T = u8`)
-        if (tv.ty == .unknown or tv.ty == .type_type) continue;
+        // No hints for unknown types; type values only with `type_values` (`const T = u8`)
+        if (tv.ty == .unknown or (tv.ty == .type_type and !opts.type_values)) continue;
         const tooltip: ?[]const u8 = if (abstract.ty == .unknown) if (a.seeded) |s| try seedNote(r, s) else null else null;
         const label = try typeLabel(r, tv.ty, opts) orelse continue;
         try out.append(r.arena, .{ .offset = at, .label = label, .kind = .type, .tooltip = tooltip });
