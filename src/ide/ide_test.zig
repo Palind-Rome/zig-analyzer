@@ -10922,6 +10922,9 @@ test "enum literal completion in a switch omits covered tags" {
         \\    blue,
         \\    pub const favorite: Color = .red;
         \\};
+        \\fn makeRed() Color {
+        \\    return .red;
+        \\}
         \\fn probe(c: Color) void {
         \\
     ;
@@ -10969,6 +10972,28 @@ test "enum literal completion in a switch omits covered tags" {
             \\
             ,
             "blue",
+        },
+        .{
+            \\    switch (c) {
+            \\        makeRed() => {},
+            \\        .<|> => {},
+            \\        else => {},
+            \\    }
+            \\}
+            \\
+            ,
+            "green blue",
+        },
+        .{
+            \\    switch (c) {
+            \\        @enumFromInt(0) => {},
+            \\        .<|> => {},
+            \\        else => {},
+            \\    }
+            \\}
+            \\
+            ,
+            "green blue",
         },
     };
     for (cases) |c| {
