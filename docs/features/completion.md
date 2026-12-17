@@ -53,6 +53,10 @@ After `.` on a value (a single-item pointer is dereferenced once), completion li
 
 Field completions carry the field type as their detail. When the client supports completion item label details, the type is also a label annotation in the form `: type`; for a source field with a default value, the source of the default expression follows as `: type = default`. This applies to fields in initializers, member completion, and member paths of local values. The default expression is collapsed to one line without comments and is not evaluated. Fields of types constructed with `@Struct` have no source expression, so they carry only their type.
 
+## Enum literals
+
+After `.` where the expected type is an enum or a union tag, completion lists its tags and the declarations that can serve as decl literals. In a switch prong, tags that other items of the switch definitely evaluate to are left out, whether they are written as enum literals, qualified references, or aliases; the item at the cursor itself does not count.
+
 ## Postfix completion
 
 After `.` on a value, completions by its type follow its members (sort text `~`):

@@ -1249,9 +1249,9 @@ const Inferrer = struct {
                     if (operand.ty == .unknown) try inf.noteUnknownResult(item);
                     // `a...b`: the compiler coerces both bounds to the item type, like a scalar item
                     if (switchRange(inf.body, item)) |range| for (range) |bound| {
-                        _ = try inf.infer(bound, item_ty);
+                        _ = try inf.inferComptime(bound, item_ty);
                     };
-                    _ = try inf.infer(item, item_ty);
+                    _ = try inf.inferComptime(item, item_ty);
                 };
                 // Labeled switch: the value of `break :label value` is also a result
                 const label = inf.switchLabel(e, s.operand);

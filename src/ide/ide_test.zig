@@ -11063,9 +11063,9 @@ test "enum literal completion above a line that starts with `.name`" {
         .{ s ++ "fn f() void {\n    const s: S = .{\n        .a = 1,\n        .<|>\n        .b = 2,\n    };\n    _ = s;\n}\n", "c d" },
         .{ s ++ "fn f() void {\n    const s: S = .{\n        .<|>\n        .a = 1,\n    };\n    _ = s;\n}\n", "b c d" },
         .{ s ++ "fn f() void {\n    const s: S = .{\n        .a = 1,\n        .c<|>\n        .b = 2,\n    };\n    _ = s;\n}\n", "c d" },
-        .{ color ++ "fn f(c: Color) void {\n    switch (c) {\n        .<|>\n        .blue => {},\n    }\n}\n", "red green blue" },
-        .{ color ++ "fn f(c: Color) void {\n    switch (c) {\n        .red,\n        .<|>\n        .blue,\n        => {},\n    }\n}\n", "red green blue" },
-        .{ color ++ "fn f(c: Color) void {\n    switch (c) {\n        .r<|>\n        .blue => {},\n    }\n}\n", "red green blue" },
+        .{ color ++ "fn f(c: Color) void {\n    switch (c) {\n        .<|>\n        .blue => {},\n    }\n}\n", "red green" },
+        .{ color ++ "fn f(c: Color) void {\n    switch (c) {\n        .red,\n        .<|>\n        .blue,\n        => {},\n    }\n}\n", "green" },
+        .{ color ++ "fn f(c: Color) void {\n    switch (c) {\n        .r<|>\n        .blue => {},\n    }\n}\n", "red green" },
         .{ color ++ "fn f() void {\n    paint(\n        .<|>\n        .blue,\n    );\n}\n", "red green blue" },
         .{ color ++ "const T = struct { a: Color = .red, d: Color = .red };\nfn f() void {\n    const t: T = .{\n        .d = .<|>\n        .a = .red,\n    };\n    _ = t;\n}\n", "red green blue" },
         .{ color ++ "const T = struct { a: Color = .red, d: Color = .red };\nfn f() void {\n    const t: T = .{\n        .d = .g<|>\n        .a = .red,\n    };\n    _ = t;\n}\n", "red green blue" },
@@ -11086,6 +11086,148 @@ test "enum literal completion above a line that starts with `.name`" {
         const at = try w.add("/p/build.zig.zon", text);
         try testing.expectEqualStrings("fingerprint version minimum_zig_version paths", try completionAt(&w, at));
     }
+}
+
+test "enum literal completion in a switch omits covered tags" {
+    const prefix =
+        \\const Color = enum {
+        \\    red,
+        \\    green,
+        \\    blue,
+        \\    pub const favorite: Color = .red;
+        \\};
+        \\fn makeRed() Color {
+        \\    return .red;
+        \\}
+        \\fn probe(c: Color) void {
+        \\
+    ;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{
+            \\    switch (c) {
+            \\        .red => {},
+            \\        .<|> => {},
+            \\        .green => {},
+            \\        else => {},
+            \\    }
+            \\}
+            \\
+            ,
+            "blue",
+        },
+        .{
+            \\    switch (c) {
+            \\        Color.red => {},
+            \\        .<|> => {},
+            \\        else => {},
+            \\    }
+            \\}
+            \\
+            ,
+            "green blue",
+        },
+        .{
+            \\    switch (c) {
+            \\        .favorite => {},
+            \\        .<|> => {},
+            \\        else => {},
+            \\    }
+            \\}
+            \\
+            ,
+            "green blue",
+        },
+        .{
+            \\    switch (c) {
+            \\        .red, .<|>, .green => {},
+            \\        else => {},
+            \\    }
+            \\}
+            \\
+            ,
+            "blue",
+        },
+        .{
+            \\    switch (c) {
+            \\        makeRed() => {},
+            \\        .<|> => {},
+            \\        else => {},
+            \\    }
+            \\}
+            \\
+            ,
+            "green blue",
+        },
+        .{
+            \\    switch (c) {
+            \\        @enumFromInt(0) => {},
+            \\        .<|> => {},
+            \\        else => {},
+            \\    }
+            \\}
+            \\
+            ,
+            "green blue",
+        },
+    };
+    for (cases) |c| {
+        const text = try std.mem.concat(testing.allocator, u8, &.{ prefix, c[0] });
+        defer testing.allocator.free(text);
+        const labels = try completionLabels(text);
+        defer testing.allocator.free(labels);
+        testing.expectEqualStrings(c[1], labels) catch |err| {
+            std.debug.print("completion in `{s}`\n", .{text});
+            return err;
+        };
+    }
+
+    const union_labels = try completionLabels(
+        \\const U = union(enum) { a: void, b: u8, c: void };
+        \\fn probe(u: U) void {
+        \\    switch (u) {
+        \\        .a => {},
+        \\        .<|> => {},
+        \\        else => {},
+        \\    }
+        \\}
+        \\
+    );
+    defer testing.allocator.free(union_labels);
+    try testing.expectEqualStrings("b c", union_labels);
+
+    const union_alias_labels = try completionLabels(
+        \\const U = union(enum) {
+        \\    a: void,
+        \\    b: u8,
+        \\    c: void,
+        \\    pub const case_a: U = .a;
+        \\};
+        \\const previously_a: U = .a;
+        \\fn probe(u: U) void {
+        \\    switch (u) {
+        \\        previously_a => {},
+        \\        .<|> => {},
+        \\        else => {},
+        \\    }
+        \\}
+        \\
+    );
+    defer testing.allocator.free(union_alias_labels);
+    try testing.expectEqualStrings("b c", union_alias_labels);
+
+    const quoted_labels = try completionLabels(
+        \\const Q = enum { @"red-red", green, blue };
+        \\fn probe(q: Q) void {
+        \\    switch (q) {
+        \\        .@"red-red" => {},
+        \\        .<|> => {},
+        \\        else => {},
+        \\    }
+        \\}
+        \\
+    );
+    defer testing.allocator.free(quoted_labels);
+    try testing.expectEqualStrings("green blue", quoted_labels);
 }
 
 test "member completion offers methods taking a pointer on variables reached through namespaces" {

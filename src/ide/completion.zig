@@ -489,7 +489,8 @@ fn completeVisible(r: *Resolver, file: FileId, offset: u32, cursor_owner: *impor
         const want = a.literalExpected(e) orelse return .{ .context = .enum_literal, .at = a };
         const operand = literalOperand(b, e);
         const mode: DeclLiterals = if (r.isZon(file)) .zon else if (a.literalTagsOnly(e)) .none else if (isTryOperand(b, operand)) .@"try" else .value;
-        try expectedMembers(r, &out, if (mode == .value) try literalResultType(r, a, operand, want) else want, mode, file);
+        const covered = try switchCoveredTags(r, a, e);
+        try expectedMembers(r, &out, if (mode == .value) try literalResultType(r, a, operand, want) else want, mode, file, covered);
         return .{ .items = out.items.items, .context = .enum_literal, .at = a };
     };
 
@@ -1053,6 +1054,71 @@ fn typedMembers(r: *Resolver, out: *Collector, tv: TypedValue, mutable: bool, fr
     };
 }
 
+const TagSet = std.StringHashMapUnmanaged(void);
+
+/// Tags already covered by the switch prong item `current`, when it is one. Both earlier and
+/// later items count: a repeated case value is a compile error wherever it is written
+fn switchCoveredTags(r: *Resolver, a: context.At, current: Body.ExprId) resolve.Error!?TagSet {
+    for (a.body.exprs) |x| {
+        if (x != .@"switch") continue;
+        const sw = x.@"switch";
+        var found = false;
+        for (sw.prongs) |p| {
+            if (std.mem.indexOfScalar(Body.ExprId, p.items, current) != null) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) continue;
+        var covered: TagSet = .empty;
+        for (sw.prongs) |p| for (p.items) |item| {
+            if (item != current) try coveredSwitchItem(r, a, item, &covered);
+        };
+        return covered;
+    }
+    return null;
+}
+
+/// Adds the tag that a switch prong item definitely evaluates to. Unknown values are ignored:
+/// they may leave duplicates in the list, but never hide a tag that is still available
+fn coveredSwitchItem(r: *Resolver, a: context.At, item: Body.ExprId, covered: *TagSet) resolve.Error!void {
+    if (a.exprType(item).val) |val| switch (a.ip.key(val)) {
+        .enum_tag => |tag| {
+            try covered.put(r.arena, tag.name, {});
+            return;
+        },
+        .enum_literal => |name| {
+            if (name.len != 0) try covered.put(r.arena, name, {});
+            return;
+        },
+        .union_value => |u| {
+            try covered.put(r.arena, u.tag, {});
+            return;
+        },
+        else => {},
+    };
+    if (a.body.expr(item) == .enum_literal) {
+        const name = a.body.expr(item).enum_literal;
+        if (name.len != 0) try covered.put(r.arena, name, {});
+    }
+}
+
+fn tagCovered(covered: ?TagSet, name: []const u8) bool {
+    const set = covered orelse return false;
+    return set.contains(name);
+}
+
+fn valueCovered(ip: *InternPool, val: ?Index, covered: ?TagSet) bool {
+    const set = covered orelse return false;
+    const v = val orelse return false;
+    return switch (ip.key(v)) {
+        .enum_tag => |tag| set.contains(tag.name),
+        .enum_literal => |name| set.contains(name),
+        .union_value => |u| set.contains(u.tag),
+        else => false,
+    };
+}
+
 /// Which declarations of the expected type `expectedMembers` lists
 const DeclLiterals = enum {
     /// None: the expected type comes from peer type resolution, which names only tags
@@ -1071,7 +1137,7 @@ const DeclLiterals = enum {
 /// by `decl_literals`. As in the compiler, the members are looked up in the expected type with
 /// error unions, optionals and single-item pointers stripped (`fn f() !Color { return .red; }`),
 /// and must coerce to the expected type itself: a tag does not coerce to a pointer
-fn expectedMembers(r: *Resolver, out: *Collector, ty: Index, decl_literals: DeclLiterals, from: FileId) resolve.Error!void {
+fn expectedMembers(r: *Resolver, out: *Collector, ty: Index, decl_literals: DeclLiterals, from: FileId, covered: ?TagSet) resolve.Error!void {
     const ip = r.ctx.db.env.ip;
     var t = ty;
     var through_ptr = false;
@@ -1095,16 +1161,16 @@ fn expectedMembers(r: *Resolver, out: *Collector, ty: Index, decl_literals: Decl
         .reified_type => |rt| {
             if (!tags) return;
             switch (rt.kind) {
-                .@"enum" => for (rt.names) |name| try out.add(.{ .label = name, .kind = .enum_member }),
+                .@"enum" => for (rt.names) |name| if (!tagCovered(covered, name)) try out.add(.{ .label = name, .kind = .enum_member }),
                 .@"union" => if (rt.tag != null) for (rt.names, 0..) |name, i| {
-                    if (all_tags or try onePossibleValue(r, if (i < rt.types.len) rt.types[i] else .unknown)) try out.add(.{ .label = name, .kind = .enum_member });
+                    if ((all_tags or try onePossibleValue(r, if (i < rt.types.len) rt.types[i] else .unknown)) and !tagCovered(covered, name)) try out.add(.{ .label = name, .kind = .enum_member });
                 },
                 .@"struct" => {},
             }
             return;
         },
         .union_tag_type => {
-            if (tags) for (try eval.enumMemberNames(r, t)) |name| try out.add(.{ .label = name, .kind = .enum_member });
+            if (tags) for (try eval.enumMemberNames(r, t)) |name| if (!tagCovered(covered, name)) try out.add(.{ .label = name, .kind = .enum_member });
             return;
         },
         .container_type => {},
@@ -1120,17 +1186,18 @@ fn expectedMembers(r: *Resolver, out: *Collector, ty: Index, decl_literals: Decl
         const name = it.name orelse continue;
         switch (it.kind) {
             .field => if (tags) switch (kind) {
-                .@"enum" => try out.add(.{ .label = name, .kind = .enum_member, .doc = it.doc }),
+                .@"enum" => if (!tagCovered(covered, name)) try out.add(.{ .label = name, .kind = .enum_member, .doc = it.doc }),
                 .@"union" => if (tagged) {
                     const field_ty = if (all_tags) .unknown else (try r.ctx.get(queries.DeclType, .{ .owner = .{ .file = ns.file, .item = it.ast_id }, .inst = inst })).ty;
-                    if (try onePossibleValue(r, field_ty)) try out.add(.{ .label = name, .kind = .enum_member, .doc = it.doc });
+                    if ((try onePossibleValue(r, field_ty)) and !tagCovered(covered, name)) try out.add(.{ .label = name, .kind = .enum_member, .doc = it.doc });
                 },
                 else => {},
             },
             .@"const", .@"fn" => {
                 if (decl_literals == .none or decl_literals == .zon or (ns.file != from and !it.flags.is_pub)) continue;
-                const decl_ty = (try r.ctx.get(queries.DeclType, .{ .owner = .{ .file = ns.file, .item = it.ast_id }, .inst = inst })).ty;
-                if (!producesType(ip, decl_ty, ty, it.kind == .@"fn", decl_literals == .@"try")) continue;
+                const decl_tv = try r.ctx.get(queries.DeclType, .{ .owner = .{ .file = ns.file, .item = it.ast_id }, .inst = inst });
+                if (!producesType(ip, decl_tv.ty, ty, it.kind == .@"fn", decl_literals == .@"try")) continue;
+                if (valueCovered(ip, decl_tv.val, covered)) continue;
                 const is_fn = it.kind == .@"fn";
                 try out.add(.{ .label = name, .kind = kindOf(try symbol_kind.ofDecl(r, ns.file, m)), .doc = try context.doc(r, .{ .item = .{ .file = ns.file, .item = m } }), .target = if (is_fn) .{ .decl = .{ .file = ns.file, .item = m } } else null });
             },
