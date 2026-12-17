@@ -1956,7 +1956,8 @@ test "inlay hint settings apply to requests and refresh the client when they cha
         \\    const o: ?u32 = 1;
         \\    if (o) |captured| _ = captured;
         \\    const v = o orelse 0;
-        \\    _ = .{ p, v };
+        \\    const T = u8;
+        \\    _ = .{ p, v, T };
         \\}
         \\
     ;
@@ -2014,6 +2015,19 @@ test "inlay hint settings apply to requests and refresh the client when they cha
     _ = try h.request("zig-analyzer/waitIdle", {});
     try testing.expect(refreshes(&h) > before);
     try testing.expectEqualStrings("n: : u32 : u32", try labels(&h));
+
+    // type_values alone adds the hints of bindings whose value is a type
+    before = refreshes(&h);
+    try h.notify("workspace/didChangeConfiguration", .{ .settings = .{ .@"zig-analyzer" = .{ .inlay_hints = .{
+        .types = true,
+        .type_values = true,
+        .capture_types = true,
+        .field_types = false,
+        .exclude_single_argument = false,
+    } } } });
+    _ = try h.request("zig-analyzer/waitIdle", {});
+    try testing.expect(refreshes(&h) > before);
+    try testing.expectEqualStrings("n: : u32 : u32 : type", try labels(&h));
     _ = try h.request("shutdown", {});
     try h.notify("exit", {});
 }
