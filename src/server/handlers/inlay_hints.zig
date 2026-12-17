@@ -18,6 +18,7 @@ pub fn inlayHint(server: *Server, r: *Resolver, arena: Allocator, params: types.
         const c = server.config.load(.acquire);
         break :blk .{
             .types = c.inlay_types,
+            .type_values = c.inlay_type_values,
             .capture_types = c.inlay_capture_types,
             .field_types = c.inlay_field_types,
             .anonymous_containers = c.inlay_anonymous_containers,

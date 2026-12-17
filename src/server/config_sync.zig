@@ -63,7 +63,8 @@ fn applyConfig(server: *Server, fresh: Config) Allocator.Error!void {
     const build_was_enabled = old.build_enable;
     const sub_projects_changed = old.build_sub_projects != new.build_sub_projects;
     const watcher_changed = old.files_watcher != new.files_watcher;
-    const inlay_changed = old.inlay_types != new.inlay_types or old.inlay_capture_types != new.inlay_capture_types or
+    const inlay_changed = old.inlay_types != new.inlay_types or old.inlay_type_values != new.inlay_type_values or
+        old.inlay_capture_types != new.inlay_capture_types or
         old.inlay_field_types != new.inlay_field_types or
         old.inlay_anonymous_containers != new.inlay_anonymous_containers or
         old.inlay_parameters != new.inlay_parameters or old.inlay_builtin_parameters != new.inlay_builtin_parameters or

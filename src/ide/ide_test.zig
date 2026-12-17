@@ -5973,6 +5973,41 @@ test "inlay hint options" {
     }
 }
 
+test "inlay hints: type values" {
+    const text =
+        \\fn f() void {
+        \\    const n = 123;
+        \\    const T = @TypeOf(n);
+        \\    _ = T;
+        \\    inline for (.{ u8, u16 }) |U| { _ = U; }
+        \\}
+        \\
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const file = (try w.add("/p/main.zig", text)).file;
+    try testing.expectEqualStrings(
+        \\fn f() void {
+        \\    const n: comptime_int = 123;
+        \\    const T = @TypeOf(n);
+        \\    _ = T;
+        \\    inline for (.{ u8, u16 }) |U| { _ = U; }
+        \\}
+        \\
+    , try inlaid(&w, file, text, .{ .parameters = false }));
+    try testing.expectEqualStrings(
+        \\fn f() void {
+        \\    const n: comptime_int = 123;
+        \\    const T: type = @TypeOf(n);
+        \\    _ = T;
+        \\    inline for (.{ u8, u16 }) |U: type| { _ = U; }
+        \\}
+        \\
+    , try inlaid(&w, file, text, .{ .parameters = false, .type_values = true }));
+    try testing.expectEqualStrings(text, try inlaid(&w, file, text, .{ .parameters = false, .types = false, .type_values = true }));
+}
+
 /// Inserts the hints at their positions in the source: a parameter name hint is followed by a
 /// space, as shown in the editor
 fn inlaid(w: *World, file: FileId, text: []const u8, opts: inlay_hints.Options) ![]const u8 {
