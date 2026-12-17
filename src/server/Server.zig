@@ -1471,7 +1471,7 @@ fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams)
             .definitionProvider = .{ .boolean = true },
             .declarationProvider = .{ .boolean = true },
             .typeDefinitionProvider = .{ .boolean = true },
-            .completionProvider = .{ .triggerCharacters = completion_triggers, .resolveProvider = true },
+            .completionProvider = .{ .triggerCharacters = completion_triggers, .resolveProvider = true, .completionItem = .{ .labelDetailsSupport = true } },
             .hoverProvider = .{ .boolean = true },
             .signatureHelpProvider = .{ .triggerCharacters = &.{ "(", "," } },
             .inlayHintProvider = .{ .boolean = true },

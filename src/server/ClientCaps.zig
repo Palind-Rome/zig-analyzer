@@ -30,6 +30,8 @@ snippet_support: bool = false,
 /// The client supports insert and replace ranges in completion items
 /// (`completionItem.insertReplaceSupport`)
 insert_replace_support: bool = false,
+/// The client supports completion item label details (`completionItem.labelDetailsSupport`)
+label_details_support: bool = false,
 /// The client sends `CompletionParams.context` (`completion.contextSupport`)
 completion_context_support: bool = false,
 /// The client supports `prepareRename` (`rename.prepareSupport`); otherwise `renameProvider` is
@@ -79,6 +81,7 @@ pub fn read(caps: *ClientCaps, client: types.ClientCapabilities) void {
     if (client.textDocument) |td| if (td.completion) |c| if (c.completionItem) |ci| {
         caps.snippet_support = ci.snippetSupport orelse false;
         caps.insert_replace_support = ci.insertReplaceSupport orelse false;
+        caps.label_details_support = ci.labelDetailsSupport orelse false;
     };
     if (client.textDocument) |td| {
         if (td.rename) |rn| caps.prepare_rename = rn.prepareSupport orelse false;

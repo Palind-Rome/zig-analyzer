@@ -51,6 +51,8 @@ An empty word, or one that is already a keyword, has no node of its own in the s
 
 After `.` on a value (a single-item pointer is dereferenced once), completion lists its fields and the functions callable on it as methods; those in other files must be `pub`. As the compiler requires, a non-const pointer receiver needs a value that can be modified, by the same rule that infers `&x`. A first parameter that is `anytype` or cannot be computed counts as receiving the value.
 
+Field completions carry the field type as their detail. When the client supports completion item label details, the type is also a label annotation in the form `: type`; for a source field with a default value, the source of the default expression follows as `: type = default`. This applies to fields in initializers, member completion, and member paths of local values. The default expression is collapsed to one line without comments and is not evaluated. Fields of types constructed with `@Struct` have no source expression, so they carry only their type.
+
 ## Postfix completion
 
 After `.` on a value, completions by its type follow its members (sort text `~`):
