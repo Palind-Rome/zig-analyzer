@@ -101,6 +101,10 @@ test "full lifecycle: initialize, document sync, read requests, shutdown" {
     const init_result = msgs[0].object.get("result").?.object;
     try testing.expectEqualStrings("utf-8", init_result.get("capabilities").?.object.get("positionEncoding").?.string);
     try testing.expectEqualStrings("zig-analyzer", init_result.get("serverInfo").?.object.get("name").?.string);
+    const triggers = init_result.get("capabilities").?.object.get("completionProvider").?.object.get("triggerCharacters").?.array.items;
+    var colon_trigger = false;
+    for (triggers) |trigger| colon_trigger = colon_trigger or std.mem.eql(u8, trigger.string, ":");
+    try testing.expect(colon_trigger);
 
     const st = msgs[1].object.get("result").?.object;
     try testing.expectEqual(2, msgs[1].object.get("id").?.integer);
