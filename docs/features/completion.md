@@ -51,6 +51,10 @@ An empty word, or one that is already a keyword, has no node of its own in the s
 
 After `.` on a value (a single-item pointer is dereferenced once), completion lists its fields and the functions callable on it as methods; those in other files must be `pub`. As the compiler requires, a non-const pointer receiver needs a value that can be modified, by the same rule that infers `&x`. A first parameter that is `anytype` or cannot be computed counts as receiving the value.
 
+## Enum literals
+
+After `.` where the expected type is an enum or a union tag, completion lists its tags and the declarations that can serve as decl literals. In a switch prong, tags that other items of the switch definitely evaluate to are left out, whether they are written as enum literals, qualified references, or aliases; the item at the cursor itself does not count.
+
 ## Postfix completion
 
 After `.` on a value, completions by its type follow its members (sort text `~`):
