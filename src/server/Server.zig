@@ -1450,6 +1450,12 @@ fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams)
     }
     for (root_uris.items) |root_uri| try project_set.addRoot(server, root_uri);
 
+    // `:` can be filtered only when the client says how completion was triggered
+    const completion_triggers: []const []const u8 = if (server.caps.completion_context_support)
+        &.{ ".", ":", "@", "\"", "/" }
+    else
+        &.{ ".", "@", "\"", "/" };
+
     return .{
         .capabilities = .{
             .positionEncoding = server.encoding.toLsp(),
@@ -1465,7 +1471,7 @@ fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams)
             .definitionProvider = .{ .boolean = true },
             .declarationProvider = .{ .boolean = true },
             .typeDefinitionProvider = .{ .boolean = true },
-            .completionProvider = .{ .triggerCharacters = &.{ ".", ":", "@", "\"", "/" }, .resolveProvider = true },
+            .completionProvider = .{ .triggerCharacters = completion_triggers, .resolveProvider = true },
             .hoverProvider = .{ .boolean = true },
             .signatureHelpProvider = .{ .triggerCharacters = &.{ "(", "," } },
             .inlayHintProvider = .{ .boolean = true },

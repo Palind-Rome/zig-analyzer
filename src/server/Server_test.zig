@@ -74,7 +74,7 @@ test "full lifecycle: initialize, document sync, read requests, shutdown" {
     testing.log_level = .err;
     defer testing.log_level = prev_level;
     try s.run(frame(
-        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"general":{"positionEncodings":["utf-16","utf-8"]}},"initializationOptions":{"zig":{"path":"/nonexistent/zig"}}}}
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"general":{"positionEncodings":["utf-16","utf-8"]},"textDocument":{"completion":{"contextSupport":true}}},"initializationOptions":{"zig":{"path":"/nonexistent/zig"}}}}
     ) ++ frame(
         \\{"jsonrpc":"2.0","method":"initialized","params":{}}
     ) ++ frame(
@@ -127,6 +127,24 @@ test "full lifecycle: initialize, document sync, read requests, shutdown" {
     const last = notes[notes.len - 1].object;
     try testing.expectEqualStrings("textDocument/publishDiagnostics", last.get("method").?.string);
     try testing.expectEqual(0, last.get("params").?.object.get("diagnostics").?.array.items.len);
+}
+
+test "colon completion trigger requires completion context support" {
+    const Harness = @import("test_harness.zig").Harness;
+    const Empty = struct {};
+    for ([_]bool{ false, true }) |support| {
+        var h: Harness = undefined;
+        try h.start();
+        defer h.finish();
+        const init = if (support)
+            try h.request("initialize", .{ .capabilities = .{ .textDocument = .{ .completion = .{ .contextSupport = true } } } })
+        else
+            try h.request("initialize", .{ .capabilities = Empty{} });
+        const triggers = init.object.get("result").?.object.get("capabilities").?.object.get("completionProvider").?.object.get("triggerCharacters").?.array.items;
+        var colon_trigger = false;
+        for (triggers) |trigger| colon_trigger = colon_trigger or std.mem.eql(u8, trigger.string, ":");
+        try testing.expectEqual(support, colon_trigger);
+    }
 }
 
 test "duplicate initialized is ignored, including after shutdown" {
