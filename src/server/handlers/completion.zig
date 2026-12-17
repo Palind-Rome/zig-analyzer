@@ -50,11 +50,13 @@ pub fn completion(server: *Server, r: *Resolver, arena: Allocator, params: types
     const max_auto_imports, const snippets, const placeholders = .{ config.completion_max_auto_imports, config.completion_snippets, config.completion_argument_placeholders };
     const call_snippets = config.completion_call_snippets;
     const import_options = server.importOptionsFor(file);
-    // `/` and `"` are trigger characters for paths; typed elsewhere they start no name
-    const path_trigger = blk: {
-        const c = params.context orelse break :blk false;
-        const t = c.triggerCharacter orelse break :blk false;
-        break :blk c.triggerKind == .TriggerCharacter and (std.mem.eql(u8, t, "/") or std.mem.eql(u8, t, "\""));
+    // `/` and `"` are trigger characters for paths, `:` for labels; typed elsewhere they start
+    // no name
+    const path_trigger, const label_trigger = blk: {
+        const c = params.context orelse break :blk .{ false, false };
+        const t = c.triggerCharacter orelse break :blk .{ false, false };
+        if (c.triggerKind != .TriggerCharacter) break :blk .{ false, false };
+        break :blk .{ std.mem.eql(u8, t, "/") or std.mem.eql(u8, t, "\""), std.mem.eql(u8, t, ":") };
     };
     const result = try ide.completion.complete(r, file, offset, .{
         .auto_import = auto_import and imports_ready,
@@ -65,6 +67,7 @@ pub fn completion(server: *Server, r: *Resolver, arena: Allocator, params: types
         .call_snippets = call_snippets,
         .argument_placeholders = placeholders,
         .paths_only = path_trigger,
+        .labels_only = label_trigger,
     });
     const imports_waiting = auto_import and !imports_ready and result.import_position;
     if (imports_waiting) {

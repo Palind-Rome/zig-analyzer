@@ -1940,6 +1940,57 @@ test "completion triggered by `/` or `\"` lists only paths" {
     try h.notify("exit", {});
 }
 
+test "completion triggered by `:` lists only labels" {
+    const Harness = @import("test_harness.zig").Harness;
+    const Empty = struct {};
+    var h: Harness = undefined;
+    try h.start();
+    defer h.finish();
+    _ = try h.request("initialize", .{ .capabilities = .{ .textDocument = .{ .completion = .{ .contextSupport = true } } } });
+    try h.notify("initialized", Empty{});
+    const uri = "untitled:colon-trigger.zig";
+    const text =
+        \\fn f() void {
+        \\    blk: {
+        \\        break :blk;
+        \\    }
+        \\    lp: while (true) {
+        \\        continue :lp;
+        \\    }
+        \\    const x: u32 = 1;
+        \\    _ = x;
+        \\}
+        \\
+    ;
+    try h.notify("textDocument/didOpen", .{ .textDocument = .{ .uri = uri, .languageId = "zig", .version = 1, .text = text } });
+    _ = try h.request("zig-analyzer/waitIdle", {});
+
+    const labelsAt = struct {
+        fn at(hh: *Harness, line: u32, character: u32, context: anytype) ![]const u8 {
+            const resp = try hh.request("textDocument/completion", .{
+                .textDocument = .{ .uri = "untitled:colon-trigger.zig" },
+                .position = .{ .line = line, .character = character },
+                .context = context,
+            });
+            const result = resp.object.get("result").?;
+            const items = if (result == .array) result.array.items else result.object.get("items").?.array.items;
+            var out: std.ArrayList([]const u8) = .empty;
+            for (items) |it| try out.append(hh.arena.allocator(), it.object.get("label").?.string);
+            return std.mem.join(hh.arena.allocator(), " ", out.items);
+        }
+    }.at;
+
+    try testing.expectEqualStrings("blk", try labelsAt(&h, 2, 15, .{ .triggerKind = 2, .triggerCharacter = ":" }));
+    try testing.expectEqualStrings("lp", try labelsAt(&h, 5, 18, .{ .triggerKind = 2, .triggerCharacter = ":" }));
+
+    // A colon in a type position starts no completion, while invoked completion is unchanged
+    try testing.expectEqualStrings("", try labelsAt(&h, 7, 12, .{ .triggerKind = 2, .triggerCharacter = ":" }));
+    try testing.expect((try labelsAt(&h, 7, 12, .{ .triggerKind = 1 })).len != 0);
+
+    _ = try h.request("shutdown", {});
+    try h.notify("exit", {});
+}
+
 test "inlay hint settings apply to requests and refresh the client when they change" {
     const Harness = @import("test_harness.zig").Harness;
     var h: Harness = undefined;
