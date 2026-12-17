@@ -243,6 +243,7 @@
     .@"config.options.diagnostics_inactive_code" = "Mark code the current build configuration does not compile as inactive.",
     .@"config.options.diagnostics_debounce_ms" = "Milliseconds without edits before live diagnostics run.",
     .@"config.options.types" = "Types of untyped locals, of captures, and of fields in initializers.",
+    .@"config.options.type_values" = "<code>: type</code> for variables and captures whose value is a type.",
     .@"config.options.anonymous_containers" = "Also show types that have an anonymous container.",
     .@"config.options.parameters" = "Parameter names at call arguments, and at arguments of builtins such as <code>@memcpy</code>.",
     .@"config.options.exclude_single_argument" = "No parameter names for single-argument calls.",
