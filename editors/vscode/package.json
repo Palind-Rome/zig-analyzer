@@ -305,6 +305,11 @@
           "default": true,
           "markdownDescription": "Inferred types of local variables without a type annotation."
         },
+        "zig-analyzer.inlay_hints.type_values": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "`: type` hints for local variables and captures whose value is a type. Needs `#zig-analyzer.inlay_hints.types#`."
+        },
         "zig-analyzer.inlay_hints.capture_types": {
           "type": "boolean",
           "default": true,

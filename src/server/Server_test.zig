@@ -74,7 +74,7 @@ test "full lifecycle: initialize, document sync, read requests, shutdown" {
     testing.log_level = .err;
     defer testing.log_level = prev_level;
     try s.run(frame(
-        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"general":{"positionEncodings":["utf-16","utf-8"]}},"initializationOptions":{"zig":{"path":"/nonexistent/zig"}}}}
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"general":{"positionEncodings":["utf-16","utf-8"]},"textDocument":{"completion":{"contextSupport":true}}},"initializationOptions":{"zig":{"path":"/nonexistent/zig"}}}}
     ) ++ frame(
         \\{"jsonrpc":"2.0","method":"initialized","params":{}}
     ) ++ frame(
@@ -101,6 +101,10 @@ test "full lifecycle: initialize, document sync, read requests, shutdown" {
     const init_result = msgs[0].object.get("result").?.object;
     try testing.expectEqualStrings("utf-8", init_result.get("capabilities").?.object.get("positionEncoding").?.string);
     try testing.expectEqualStrings("zig-analyzer", init_result.get("serverInfo").?.object.get("name").?.string);
+    const triggers = init_result.get("capabilities").?.object.get("completionProvider").?.object.get("triggerCharacters").?.array.items;
+    var colon_trigger = false;
+    for (triggers) |trigger| colon_trigger = colon_trigger or std.mem.eql(u8, trigger.string, ":");
+    try testing.expect(colon_trigger);
 
     const st = msgs[1].object.get("result").?.object;
     try testing.expectEqual(2, msgs[1].object.get("id").?.integer);
@@ -123,6 +127,24 @@ test "full lifecycle: initialize, document sync, read requests, shutdown" {
     const last = notes[notes.len - 1].object;
     try testing.expectEqualStrings("textDocument/publishDiagnostics", last.get("method").?.string);
     try testing.expectEqual(0, last.get("params").?.object.get("diagnostics").?.array.items.len);
+}
+
+test "colon completion trigger requires completion context support" {
+    const Harness = @import("test_harness.zig").Harness;
+    const Empty = struct {};
+    for ([_]bool{ false, true }) |support| {
+        var h: Harness = undefined;
+        try h.start();
+        defer h.finish();
+        const init = if (support)
+            try h.request("initialize", .{ .capabilities = .{ .textDocument = .{ .completion = .{ .contextSupport = true } } } })
+        else
+            try h.request("initialize", .{ .capabilities = Empty{} });
+        const triggers = init.object.get("result").?.object.get("capabilities").?.object.get("completionProvider").?.object.get("triggerCharacters").?.array.items;
+        var colon_trigger = false;
+        for (triggers) |trigger| colon_trigger = colon_trigger or std.mem.eql(u8, trigger.string, ":");
+        try testing.expectEqual(support, colon_trigger);
+    }
 }
 
 test "duplicate initialized is ignored, including after shutdown" {
@@ -1990,6 +2012,57 @@ test "completion triggered by `/` or `\"` lists only paths" {
     try h.notify("exit", {});
 }
 
+test "completion triggered by `:` lists only labels" {
+    const Harness = @import("test_harness.zig").Harness;
+    const Empty = struct {};
+    var h: Harness = undefined;
+    try h.start();
+    defer h.finish();
+    _ = try h.request("initialize", .{ .capabilities = .{ .textDocument = .{ .completion = .{ .contextSupport = true } } } });
+    try h.notify("initialized", Empty{});
+    const uri = "untitled:colon-trigger.zig";
+    const text =
+        \\fn f() void {
+        \\    blk: {
+        \\        break :blk;
+        \\    }
+        \\    lp: while (true) {
+        \\        continue :lp;
+        \\    }
+        \\    const x: u32 = 1;
+        \\    _ = x;
+        \\}
+        \\
+    ;
+    try h.notify("textDocument/didOpen", .{ .textDocument = .{ .uri = uri, .languageId = "zig", .version = 1, .text = text } });
+    _ = try h.request("zig-analyzer/waitIdle", {});
+
+    const labelsAt = struct {
+        fn at(hh: *Harness, line: u32, character: u32, context: anytype) ![]const u8 {
+            const resp = try hh.request("textDocument/completion", .{
+                .textDocument = .{ .uri = "untitled:colon-trigger.zig" },
+                .position = .{ .line = line, .character = character },
+                .context = context,
+            });
+            const result = resp.object.get("result").?;
+            const items = if (result == .array) result.array.items else result.object.get("items").?.array.items;
+            var out: std.ArrayList([]const u8) = .empty;
+            for (items) |it| try out.append(hh.arena.allocator(), it.object.get("label").?.string);
+            return std.mem.join(hh.arena.allocator(), " ", out.items);
+        }
+    }.at;
+
+    try testing.expectEqualStrings("blk", try labelsAt(&h, 2, 15, .{ .triggerKind = 2, .triggerCharacter = ":" }));
+    try testing.expectEqualStrings("lp", try labelsAt(&h, 5, 18, .{ .triggerKind = 2, .triggerCharacter = ":" }));
+
+    // A colon in a type position starts no completion, while invoked completion is unchanged
+    try testing.expectEqualStrings("", try labelsAt(&h, 7, 12, .{ .triggerKind = 2, .triggerCharacter = ":" }));
+    try testing.expect((try labelsAt(&h, 7, 12, .{ .triggerKind = 1 })).len != 0);
+
+    _ = try h.request("shutdown", {});
+    try h.notify("exit", {});
+}
+
 test "inlay hint settings apply to requests and refresh the client when they change" {
     const Harness = @import("test_harness.zig").Harness;
     var h: Harness = undefined;
@@ -2010,7 +2083,8 @@ test "inlay hint settings apply to requests and refresh the client when they cha
         \\    const o: ?u32 = 1;
         \\    if (o) |captured| _ = captured;
         \\    const v = o orelse 0;
-        \\    _ = .{ p, v };
+        \\    const T = u8;
+        \\    _ = .{ p, v, T };
         \\}
         \\
     ;
@@ -2068,6 +2142,19 @@ test "inlay hint settings apply to requests and refresh the client when they cha
     _ = try h.request("zig-analyzer/waitIdle", {});
     try testing.expect(refreshes(&h) > before);
     try testing.expectEqualStrings("n: : u32 : u32", try labels(&h));
+
+    // type_values alone adds the hints of bindings whose value is a type
+    before = refreshes(&h);
+    try h.notify("workspace/didChangeConfiguration", .{ .settings = .{ .@"zig-analyzer" = .{ .inlay_hints = .{
+        .types = true,
+        .type_values = true,
+        .capture_types = true,
+        .field_types = false,
+        .exclude_single_argument = false,
+    } } } });
+    _ = try h.request("zig-analyzer/waitIdle", {});
+    try testing.expect(refreshes(&h) > before);
+    try testing.expectEqualStrings("n: : u32 : u32 : type", try labels(&h));
     _ = try h.request("shutdown", {});
     try h.notify("exit", {});
 }

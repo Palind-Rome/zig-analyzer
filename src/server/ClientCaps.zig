@@ -32,6 +32,8 @@ snippet_support: bool = false,
 insert_replace_support: bool = false,
 /// The client supports completion item label details (`completionItem.labelDetailsSupport`)
 label_details_support: bool = false,
+/// The client sends `CompletionParams.context` (`completion.contextSupport`)
+completion_context_support: bool = false,
 /// The client supports `prepareRename` (`rename.prepareSupport`); otherwise `renameProvider` is
 /// a boolean, as `RenameOptions` may only be sent to such clients
 prepare_rename: bool = false,
@@ -88,6 +90,7 @@ pub fn read(caps: *ClientCaps, client: types.ClientCapabilities) void {
             if (ds.symbolKind) |k| caps.document_symbol_kinds = k.valueSet != null;
         }
         if (td.completion) |c| {
+            caps.completion_context_support = c.contextSupport orelse false;
             if (c.completionItemKind) |k| caps.completion_kinds = k.valueSet != null;
             if (c.completionItem) |ci| if (ci.documentationFormat) |f| {
                 caps.completion_markdown = acceptsMarkdown(f);

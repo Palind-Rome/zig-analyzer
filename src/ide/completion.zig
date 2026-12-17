@@ -72,6 +72,9 @@ pub const Options = struct {
     /// elsewhere: completion triggered by `/` or `"`, which outside such a string are a division,
     /// a comment, or the quotes of another string
     paths_only: bool = false,
+    /// Complete only labels after `break :` or `continue :`, with no items elsewhere: completion
+    /// triggered by `:`, which outside that position is part of a type or another construct
+    labels_only: bool = false,
 };
 
 pub const Result = struct {
@@ -138,6 +141,7 @@ pub fn complete(r: *Resolver, file: FileId, offset: u32, options: Options) resol
     var owner: imports.Owner = .unknown;
     const visible = try completeVisible(r, file, offset, &owner, options.paths_only);
     if (options.paths_only and visible.context != .path) return .{ .items = &.{} };
+    if (options.labels_only and visible.context != .label) return .{ .items = &.{} };
     const base = visible.items;
     // Auto-import and snippets only in Zig source files: inserting an import declaration or code
     // into a `.zon` or similar file would break it

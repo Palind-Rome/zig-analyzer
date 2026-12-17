@@ -85,6 +85,9 @@
     //   .inlay_hints = .{
     //       // Inferred types of local variables without a type annotation.
     //       .types = true,
+    //       // `: type` hints for local variables and captures whose value is a type.
+    //       // Needs `.types`.
+    //       .type_values = false,
     //       // Types of captures (`|x|`, `|*p|`, `|v, i|`, `|err|`). Needs `.types`.
     //       .capture_types = true,
     //       // Field types after the field names in initializers that have a result type
