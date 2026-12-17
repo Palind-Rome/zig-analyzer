@@ -29,6 +29,15 @@ fn clientCompletionKind(listed: bool, kind: types.CompletionItemKind) types.Comp
     };
 }
 
+/// Label details of a completion item. An auto-import qualifier takes the description slot; field
+/// type annotations use it when there is no qualifier.
+fn labelDetails(supported: bool, it: za.ide.completion.Item) ?types.CompletionItemLabelDetails {
+    if (!supported) return null;
+    if (it.qualifier) |q| return .{ .description = q };
+    if (it.type_annotation) |a| return .{ .description = a };
+    return null;
+}
+
 pub fn completion(server: *Server, r: *Resolver, arena: Allocator, params: types.CompletionParams) HandlerError!types.ResultType("textDocument/completion") {
     const file = try server.lookupFile(arena, params.textDocument.uri) orelse return null;
     if (try r.ctx.get(FileText, file) == null) return null;
@@ -101,7 +110,7 @@ pub fn completion(server: *Server, r: *Resolver, arena: Allocator, params: types
             .filterText = it.filter,
             .sortText = it.sort,
             .data = if (it.target) |t| try completionData(r, arena, file, t) else null,
-            .labelDetails = if (it.qualifier) |q| .{ .description = q } else null,
+            .labelDetails = labelDetails(server.caps.label_details_support, it),
         };
         // A replaced range ends at the end of the word (or path) at the cursor; inserting replaces
         // only up to the cursor. Clients that support both ranges apply the one the user chose;

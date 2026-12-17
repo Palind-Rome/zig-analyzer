@@ -4478,6 +4478,109 @@ test "completion: quoted error names after `error.@` and inside `error.@\"...\"`
     try testing.expectEqualStrings("Bad Worse", labels);
 }
 
+const ExpectedFieldCompletion = struct {
+    label: []const u8,
+    detail: []const u8,
+    annotation: []const u8,
+};
+
+fn expectFieldCompletions(text: []const u8, expected: []const ExpectedFieldCompletion) !void {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const f = try w.fixture(text);
+    var ctx = w.db.beginRead(w.arena.allocator());
+    defer ctx.end();
+    var r = resolver(&w, &ctx);
+    const at = f.cursor.?;
+    const items = (try completion.complete(&r, at.file, at.offset, .{ .auto_import = false })).items;
+    for (expected) |e| {
+        const item = for (items) |it| {
+            if (std.mem.eql(u8, it.label, e.label)) break it;
+        } else {
+            std.debug.print("missing `{s}`\n", .{e.label});
+            return error.MissingCompletion;
+        };
+        try testing.expectEqualStrings(e.detail, item.detail orelse return error.MissingDetail);
+        try testing.expectEqualStrings(e.annotation, item.type_annotation orelse return error.MissingTypeAnnotation);
+    }
+}
+
+test "field completions annotate types and source default values" {
+    const decls =
+        \\pub const S = struct {
+        \\    a: usize,
+        \\    b: usize = 123,
+        \\    c: usize =
+        \\        100 +
+        \\        23,
+        \\};
+        \\
+    ;
+    const fixture_decls = "//- /p/main.zig module:app\n" ++ decls;
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    const s = S{ .a = 456, .<|> };
+        \\    _ = s;
+        \\}
+        \\
+    , &.{
+        .{ .label = "b", .detail = "usize = 123", .annotation = ": usize = 123" },
+        .{ .label = "c", .detail = "usize = 100 + 23", .annotation = ": usize = 100 + 23" },
+    });
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    var s: S = undefined;
+        \\    _ = s.<|>;
+        \\}
+        \\
+    , &.{
+        .{ .label = "a", .detail = "usize", .annotation = ": usize" },
+        .{ .label = "b", .detail = "usize = 123", .annotation = ": usize = 123" },
+        .{ .label = "c", .detail = "usize = 100 + 23", .annotation = ": usize = 100 + 23" },
+    });
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    var s: S = undefined;
+        \\    _ = s<|>;
+        \\}
+        \\
+    , &.{
+        .{ .label = "s.a", .detail = "usize", .annotation = ": usize" },
+        .{ .label = "s.b", .detail = "usize = 123", .annotation = ": usize = 123" },
+        .{ .label = "s.c", .detail = "usize = 100 + 23", .annotation = ": usize = 100 + 23" },
+    });
+    try expectFieldCompletions(
+        \\//- /p/main.zig module:app
+        \\const lib = @import("lib.zig");
+        \\fn f() void {
+        \\    const s = lib.S{ .<|> };
+        \\    _ = s;
+        \\}
+        \\//- /p/lib.zig in:app
+        \\pub const S = struct {
+        \\    a: usize,
+        \\    b: usize = 123,
+        \\};
+        \\
+    , &.{
+        .{ .label = "a", .detail = "usize", .annotation = ": usize" },
+        .{ .label = "b", .detail = "usize = 123", .annotation = ": usize = 123" },
+    });
+    try expectFieldCompletions(
+        \\//- /p/main.zig module:app
+        \\const T = @Struct(.auto, null, &.{ "fa", "fb" }, &.{ u32, bool }, &.{ .{}, .{} });
+        \\fn f() void {
+        \\    const t: T = .{ .<|> };
+        \\    _ = t;
+        \\}
+        \\
+    , &.{
+        .{ .label = "fa", .detail = "u32", .annotation = ": u32" },
+        .{ .label = "fb", .detail = "bool", .annotation = ": bool" },
+    });
+}
+
 test "completion on the name of an existing initializer field lists the fields" {
     try expectCompletions(
         \\const S = struct { alpha: u32 = 0, beta: u32 = 0 };

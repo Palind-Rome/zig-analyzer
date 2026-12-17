@@ -1676,6 +1676,60 @@ test "a semantic tokens response is written before the refresh of a later edit" 
     try h.notify("exit", {});
 }
 
+fn expectFieldCompletionLabels(comptime supported: bool) !void {
+    const Harness = @import("test_harness.zig").Harness;
+    const Empty = struct {};
+    var h: Harness = undefined;
+    try h.start();
+    defer h.finish();
+    const init = if (supported)
+        try h.request("initialize", .{
+            .capabilities = .{ .textDocument = .{ .completion = .{ .completionItem = .{ .labelDetailsSupport = true } } } },
+        })
+    else
+        try h.request("initialize", .{ .capabilities = Empty{} });
+    const provider = init.object.get("result").?.object.get("capabilities").?.object.get("completionProvider").?;
+    try testing.expect(provider.object.get("completionItem").?.object.get("labelDetailsSupport").?.bool);
+    try h.notify("initialized", Empty{});
+    const uri = "untitled:field-labels.zig";
+    const text =
+        \\pub const S = struct {
+        \\    a: usize,
+        \\    b: usize = 123,
+        \\};
+        \\test "default_value" {
+        \\    const s = S{
+        \\        .a = 456,
+        \\        .
+        \\    };
+        \\    _ = s;
+        \\}
+        \\
+    ;
+    try h.notify("textDocument/didOpen", .{ .textDocument = .{ .uri = uri, .languageId = "zig", .version = 1, .text = text } });
+    _ = try h.request("zig-analyzer/waitIdle", {});
+    const resp = try h.request("textDocument/completion", .{ .textDocument = .{ .uri = uri }, .position = .{ .line = 7, .character = 9 } });
+    const result = resp.object.get("result").?;
+    const items = if (result == .array) result.array.items else result.object.get("items").?.array.items;
+    const item = for (items) |it| {
+        if (std.mem.eql(u8, it.object.get("label").?.string, "b")) break it;
+    } else return error.MissingCompletion;
+    try testing.expectEqualStrings("usize = 123", item.object.get("detail").?.string);
+    const label_details = item.object.get("labelDetails");
+    if (supported) {
+        try testing.expectEqualStrings(": usize = 123", label_details.?.object.get("description").?.string);
+    } else {
+        try testing.expect(label_details == null);
+    }
+    _ = try h.request("shutdown", {});
+    try h.notify("exit", {});
+}
+
+test "field completions expose type annotations according to label details support" {
+    try expectFieldCompletionLabels(true);
+    try expectFieldCompletionLabels(false);
+}
+
 test "function completions carry no signature in the list and resolve to the signature and doc" {
     const Harness = @import("test_harness.zig").Harness;
     const Empty = struct {};
