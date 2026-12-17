@@ -11195,6 +11195,26 @@ test "enum literal completion in a switch omits covered tags" {
     defer testing.allocator.free(union_labels);
     try testing.expectEqualStrings("b c", union_labels);
 
+    const union_alias_labels = try completionLabels(
+        \\const U = union(enum) {
+        \\    a: void,
+        \\    b: u8,
+        \\    c: void,
+        \\    pub const case_a: U = .a;
+        \\};
+        \\const previously_a: U = .a;
+        \\fn probe(u: U) void {
+        \\    switch (u) {
+        \\        previously_a => {},
+        \\        .<|> => {},
+        \\        else => {},
+        \\    }
+        \\}
+        \\
+    );
+    defer testing.allocator.free(union_alias_labels);
+    try testing.expectEqualStrings("b c", union_alias_labels);
+
     const quoted_labels = try completionLabels(
         \\const Q = enum { @"red-red", green, blue };
         \\fn probe(q: Q) void {

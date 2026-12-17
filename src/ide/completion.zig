@@ -1091,6 +1091,10 @@ fn coveredSwitchItem(r: *Resolver, a: context.At, item: Body.ExprId, covered: *T
             if (name.len != 0) try covered.put(r.arena, name, {});
             return;
         },
+        .union_value => |u| {
+            try covered.put(r.arena, u.tag, {});
+            return;
+        },
         else => {},
     };
     if (a.body.expr(item) == .enum_literal) {
@@ -1110,6 +1114,7 @@ fn valueCovered(ip: *InternPool, val: ?Index, covered: ?TagSet) bool {
     return switch (ip.key(v)) {
         .enum_tag => |tag| set.contains(tag.name),
         .enum_literal => |name| set.contains(name),
+        .union_value => |u| set.contains(u.tag),
         else => false,
     };
 }
