@@ -4581,6 +4581,42 @@ test "field completions annotate types and source default values" {
     });
 }
 
+test "field completions do not treat union tag values as default values" {
+    const decls =
+        \\pub const U = union(enum(u8)) {
+        \\    a: u8 = 1,
+        \\};
+        \\
+    ;
+    const fixture_decls = "//- /p/main.zig module:app\n" ++ decls;
+    const expected: []const ExpectedFieldCompletion = &.{
+        .{ .label = "a", .detail = "u8", .annotation = ": u8" },
+    };
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    const u: U = .{ .<|> };
+        \\    _ = u;
+        \\}
+        \\
+    , expected);
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    var u: U = undefined;
+        \\    _ = u.<|>;
+        \\}
+        \\
+    , expected);
+    try expectFieldCompletions(fixture_decls ++
+        \\fn f() void {
+        \\    var u: U = undefined;
+        \\    _ = u<|>;
+        \\}
+        \\
+    , &.{
+        .{ .label = "u.a", .detail = "u8", .annotation = ": u8" },
+    });
+}
+
 test "completion on the name of an existing initializer field lists the fields" {
     try expectCompletions(
         \\const S = struct { alpha: u32 = 0, beta: u32 = 0 };

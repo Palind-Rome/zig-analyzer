@@ -973,8 +973,14 @@ fn fieldText(r: *Resolver, ty: Index, default_node: ?SyntaxNode) resolve.Error!F
     return .{};
 }
 
-/// The default value node of a container field declaration
+/// The default value node of a struct field declaration; in an enum or union field the
+/// expression after `=` is a tag value
 fn fieldDefaultNode(r: *Resolver, file: FileId, item: u32) resolve.Error!?SyntaxNode {
+    const tree = try r.itemTree(file);
+    switch (tree.containers[tree.items[item].container].kind) {
+        .file, .@"struct" => {},
+        else => return null,
+    }
     const node = try r.itemNode(file, item) orelse return null;
     const field = ast.cast(ast.ContainerField, node) orelse return null;
     return field.defaultValue();
