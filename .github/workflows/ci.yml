@@ -79,6 +79,8 @@ jobs:
                 editors/vim/*) vim=true ;;
                 updates/*) updates=true ;;
                 editors/emacs/*) emacs=true ;;
+                # The Winc plugin is a manifest that only Winc itself can check
+                editors/winc/*) ;;
                 docs/*|assets/*|README*|CHANGELOG.md|LICENSE|AGENTS.md|.agents/*|.claude/*|.gitignore|.github/workflows/mirror.yml) ;;
                 # The website has a workflow of its own (website.yml) and nothing here tests it
                 website/*|wrangler.jsonc|.github/workflows/website.yml) ;;

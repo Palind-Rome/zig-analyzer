@@ -14,6 +14,7 @@ arguments. It handles `.zig` and `.zon` files, and needs Zig 0.17.0 or 0.17.1 in
 | Emacs | [Package](https://github.com/jinzhongjia/zig-analyzer.el) (eglot) |
 | Sublime Text | [LSP package](#sublime-text) |
 | Kate | [built-in LSP client](#kate) |
+| Winc | [Plugin](../editors/winc/plugins/zig-analyzer/README.md) |
 | JetBrains IDEs | [LSP4IJ](#jetbrains-ides-lsp4ij) |
 | coc.nvim | [`coc-settings.json`](#cocnvim) |
 | Other LSP clients | [generic setup](#other-clients) |
@@ -297,6 +298,34 @@ entry starts it by default.
 
 Kate's Zig highlighting mode covers `*.zig` only. To use the server for a `.zon` file, assign it
 the Zig mode in **Tools → Highlighting → Sources → Zig**.
+
+## Winc
+
+The plugin in [`editors/winc`](../editors/winc/plugins/zig-analyzer/README.md) starts the server
+for Zig and ZON files; it needs Winc 0.3.601 or later with the Language Servers module on. Winc
+has no built-in Zig server, so nothing else needs to be turned off. Install it with **Settings >
+Plugins > Add Plugin > Choose Plugin Folder** and the folder `editors/winc/plugins/zig-analyzer`.
+
+Settings go under `lsp.servers` in Winc's `config.json`, keyed by the program name. `settings` is
+the `workspace/configuration` answer, so it keeps the `zig-analyzer` wrapper:
+
+```json
+{
+  "lsp": {
+    "servers": {
+      "zig-analyzer": {
+        "settings": {
+          "zig-analyzer": { "build": { "args": ["-Dtarget=aarch64-linux"] } }
+        }
+      }
+    }
+  }
+}
+```
+
+`initializationOptions` under the same key is sent at start. Winc gives a plugin's server the
+opened folder (or the repository root) as its workspace and has no Zig root markers, so open the
+directory with `build.zig`; a project in a subfolder is not loaded from the repository root.
 
 ## JetBrains IDEs (LSP4IJ)
 
