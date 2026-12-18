@@ -304,7 +304,7 @@ the Zig mode in **Tools → Highlighting → Sources → Zig**.
 The plugin in [`editors/winc`](../editors/winc/plugins/zig-analyzer/README.md) starts the server
 for Zig and ZON files; it needs Winc 0.3.601 or later with the Language Servers module on. Winc
 has no built-in Zig server, so nothing else needs to be turned off. Install it with **Settings >
-Plugins > Add Plugin > Choose Plugin Folder** and the folder `editors/winc/plugins/zig-analyzer`.
+Plugins > Add Plugin > Load Development Plugin** and the folder `editors/winc/plugins/zig-analyzer`.
 
 Settings go under `lsp.servers` in Winc's `config.json`, keyed by the program name. `settings` is
 the `workspace/configuration` answer, so it keeps the `zig-analyzer` wrapper:
