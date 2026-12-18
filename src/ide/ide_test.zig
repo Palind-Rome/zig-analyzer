@@ -9156,16 +9156,23 @@ test "completion: call snippets without argument placeholders, and nothing chang
             return err;
         };
         // Without snippets no item has a snippet; with snippets the other items are unchanged
-        // (apart from the added snippet items)
+        // (apart from the added snippet items and the keywords they replace)
         var ctx = w.db.beginRead(w.arena.allocator());
         defer ctx.end();
         var r = resolver(&w, &ctx);
         const plain = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false })).items;
         const with = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = true })).items;
+        var expected: std.ArrayList(completion.Item) = .empty;
+        for (plain) |p| {
+            const replaced = p.kind == .keyword and for (with) |s| {
+                if (s.kind == .snippet and std.mem.eql(u8, s.label, p.label)) break true;
+            } else false;
+            if (!replaced) try expected.append(w.arena.allocator(), p);
+        }
         var rest: std.ArrayList(completion.Item) = .empty;
         for (with) |s| if (s.kind != .snippet) try rest.append(w.arena.allocator(), s);
-        try testing.expectEqual(plain.len, rest.items.len);
-        for (plain, rest.items) |p, s| {
+        try testing.expectEqual(expected.items.len, rest.items.len);
+        for (expected.items, rest.items) |p, s| {
             try testing.expect(p.snippet == null and p.kind != .snippet);
             try testing.expectEqualStrings(p.label, s.label);
             if (s.snippet == null) try testing.expectEqual(p.replace, s.replace);
@@ -9482,14 +9489,11 @@ test "completion: keywords follow the syntax position" {
         try w.init();
         defer w.deinit();
         const added = try w.add("/p/main.zig", c[0]);
-        // The same with and without snippets; a typed prefix reorders them (see `rank`)
-        for ([_]bool{ false, true }) |snippets| {
-            const got = try keywordLabels(&w, added.file, added.cursor, .{ .auto_import = false, .snippets = snippets });
-            testing.expectEqualStrings(try sortedLabels(w.arena.allocator(), c[1]), try sortedLabels(w.arena.allocator(), got)) catch |err| {
-                std.debug.print("case {d} (snippets: {}): `{s}`\n", .{ i, snippets, c[0] });
-                return err;
-            };
-        }
+        const got = try keywordLabels(&w, added.file, added.cursor, .{ .auto_import = false });
+        testing.expectEqualStrings(try sortedLabels(w.arena.allocator(), c[1]), try sortedLabels(w.arena.allocator(), got)) catch |err| {
+            std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
+            return err;
+        };
     }
 }
 
@@ -9692,6 +9696,72 @@ test "completion: keywords replace the word at the cursor and rank by the input"
         if (it.kind == .keyword and std.mem.eql(u8, it.label, "while")) break it;
     } else return error.MissingKeyword;
     try testing.expect(std.mem.order(u8, keyword.sort.?, other.sort.?) == .lt);
+}
+
+test "completion: keyword snippets replace keyword items with the same label" {
+    const cases = [_]struct {
+        source: []const u8,
+        replaced: []const []const u8,
+        kept: []const []const u8,
+    }{
+        .{
+            .source = "fn t() void {\n    fo<|>\n}\n",
+            .replaced = &.{ "if", "for", "while", "switch", "defer", "errdefer", "try", "const", "var" },
+            .kept = &.{ "comptime", "inline", "unreachable" },
+        },
+        .{
+            .source = "f<|>\n",
+            .replaced = &.{ "fn", "test", "const", "comptime" },
+            .kept = &.{ "pub", "var", "extern" },
+        },
+    };
+    for (cases, 0..) |c, case_index| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const added = try w.add("/p/main.zig", c.source);
+        var ctx = w.db.beginRead(w.arena.allocator());
+        defer ctx.end();
+        var r = resolver(&w, &ctx);
+        const items = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = true })).items;
+        for (c.replaced) |label| {
+            var count: usize = 0;
+            for (items) |it| {
+                if (!std.mem.eql(u8, it.label, label)) continue;
+                count += 1;
+                testing.expect(it.kind == .snippet) catch |err| {
+                    std.debug.print("case {d}, label `{s}`: unexpected kind `{s}`\n", .{ case_index, label, @tagName(it.kind) });
+                    return err;
+                };
+                try testing.expect(it.snippet != null);
+            }
+            testing.expectEqual(@as(usize, 1), count) catch |err| {
+                std.debug.print("case {d}, label `{s}`: got {d} items\n", .{ case_index, label, count });
+                return err;
+            };
+        }
+        for (c.kept) |label| {
+            const keyword = for (items) |it| {
+                if (it.kind == .keyword and std.mem.eql(u8, it.label, label)) break it;
+            } else return error.MissingKeyword;
+            try testing.expect(keyword.snippet == null);
+        }
+        if (case_index == 0) {
+            var previous: ?completion.Item = null;
+            for ([_][]const u8{ "for", "fori", "for range", "inline for" }) |label| {
+                const item = for (items) |it| {
+                    if (it.kind == .snippet and std.mem.eql(u8, it.label, label)) break it;
+                } else return error.MissingSnippet;
+                if (previous) |p| try testing.expect(std.mem.order(u8, p.sort.?, item.sort.?) == .lt);
+                previous = item;
+            }
+        }
+
+        const plain_items = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false })).items;
+        _ = for (plain_items) |it| {
+            if (it.kind == .keyword and std.mem.eql(u8, it.label, c.replaced[0])) break it;
+        } else return error.MissingKeyword;
+    }
 }
 
 test "completion: no keywords outside zig source files" {

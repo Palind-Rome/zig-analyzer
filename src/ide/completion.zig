@@ -4028,8 +4028,9 @@ const member_snippets = [_]Snippet{
 /// Common snippets at the start of a statement or a container member: control flow, `defer`,
 /// `errdefer`, `try`, `const` and `var` declarations, printing, assertions, logging and testing;
 /// declarations of functions, types, tests and imports, `comptime` blocks, and the `main` and
-/// `format` functions. Snippets that use `std` are offered only when `std` is the standard library;
-/// the `std` and `builtin` imports, `main` and `format` only when not declared yet
+/// `format` functions. A snippet whose label is a keyword replaces that keyword's plain completion
+/// item. Snippets that use `std` are offered only when `std` is the standard library; the `std` and
+/// `builtin` imports, `main` and `format` only when not declared yet
 fn addKeywordSnippets(r: *Resolver, file: FileId, text: []const u8, offset: u32, visible: Visible, pos: Position, items: *std.ArrayList(Item)) resolve.Error!void {
     switch (visible.context) {
         .none, .keyword_only, .scope => {},
@@ -4088,6 +4089,15 @@ fn addKeywordSnippets(r: *Resolver, file: FileId, text: []const u8, offset: u32,
 }
 
 fn addSnippet(arena: Allocator, items: *std.ArrayList(Item), label: []const u8, snippet: []const u8, range: Item.Range) Allocator.Error!void {
+    // A snippet with the same label completes the keyword; do not offer both
+    if (std.zig.Token.keywords.has(label)) {
+        for (items.items, 0..) |it, i| {
+            if (it.kind == .keyword and std.mem.eql(u8, it.label, label)) {
+                _ = items.orderedRemove(i);
+                break;
+            }
+        }
+    }
     try items.append(arena, .{ .label = label, .kind = .snippet, .detail = try preview(arena, snippet), .replace = range, .snippet = snippet, .weight = snippet_weight });
 }
 
