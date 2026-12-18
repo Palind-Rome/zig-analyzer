@@ -8,7 +8,7 @@
 
 ## 需要
 
-- Winc 0.3.601 或更高版本，并打开“语言服务器”模块。
+- Winc 0.3.798 或更高版本，并打开“语言服务器”模块。
 - `PATH` 中的 `zig-analyzer`。本插件只启动这一个程序。
   - macOS 和 Linux：`brew install jinzhongjia/tap/zig-analyzer`
   - Windows：`scoop bucket add jin https://github.com/jinzhongjia/scoop-bucket`，然后
@@ -18,7 +18,10 @@
 - `PATH` 中的 Zig 0.17.0 或 0.17.1。其他版本不会加载带 `build.zig` 的项目；项目之外的文件仍按单文件
   分析。
 
-找不到服务器时，状态栏会显示未找到，插件页会给出安装说明的链接。
+找不到服务器时，状态栏会显示未找到，插件页会列出它并给出安装说明的链接。在 macOS 和 Linux 上，
+插件页还会提供“安装”，在终端中运行 `brew install jinzhongjia/tap/zig-analyzer`（命令
+“zig-analyzer：用 Homebrew 安装服务器”作用相同），结束后 Winc 会重新查找服务器。没有 Homebrew
+时，请用其他方式安装。
 
 ## 使用
 
@@ -56,7 +59,7 @@
 ## 已知限制
 
 - 无法使用服务器自带的视图（状态、文件状态、语法树、模块图）：插件不能发送自定义请求。
-- 插件不负责安装服务器，请使用上面的命令安装。
+- 插件只能用 Homebrew 安装服务器。在 Windows 上或没有 Homebrew 时，请用上面的其他方式安装。
 
 ## 源码
 

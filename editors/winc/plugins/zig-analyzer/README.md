@@ -9,7 +9,7 @@ official Zig plugin (`winc.zig`) adds build, run, and test commands and works al
 
 ## Requirements
 
-- Winc 0.3.601 or later, with the Language Servers module turned on.
+- Winc 0.3.798 or later, with the Language Servers module turned on.
 - The `zig-analyzer` server in `PATH`. The plugin starts only this program.
   - macOS and Linux: `brew install jinzhongjia/tap/zig-analyzer`
   - Windows: `scoop bucket add jin https://github.com/jinzhongjia/scoop-bucket`, then
@@ -19,8 +19,11 @@ official Zig plugin (`winc.zig`) adds build, run, and test commands and works al
 - Zig 0.17.0 or 0.17.1 in `PATH`. A project with `build.zig` is not loaded with another version;
   files outside a project still get single-file analysis.
 
-When the server is missing, the status bar says it was not found, and the plugin page links to the
-installation guide.
+When the server is missing, the status bar says it was not found, and the plugin page lists it with
+a link to the installation guide. On macOS and Linux the plugin page also offers **Install**, which
+runs `brew install jinzhongjia/tap/zig-analyzer` in the terminal (the command **zig-analyzer:
+Install Server with Homebrew** does the same); Winc looks for the server again when it finishes.
+Without Homebrew, install the server another way.
 
 ## Usage
 
@@ -62,7 +65,8 @@ over the editor's.
 
 - The server's own views (status, file status, syntax tree, module graph) are not available:
   plugins cannot send custom requests.
-- The plugin does not install the server; use one of the commands above.
+- The plugin installs the server only with Homebrew. On Windows, and without Homebrew, use one of
+  the other ways above.
 
 ## Source
 
