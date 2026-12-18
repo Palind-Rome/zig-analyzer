@@ -1,0 +1,22 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "declarative",
+  "license": "MIT",
+  "id": "jinzhongjia.zig-analyzer",
+  "name": "%plugin.name%",
+  "version": "0.1.0",
+  "winc": ">=0.3.601",
+  "description": "%plugin.description%",
+  "permissions": [{ "kind": "process", "command": "zig-analyzer" }],
+  "requires": [
+    {
+      "program": "zig-analyzer",
+      "message": "%requires.server%",
+      "url": "https://github.com/jinzhongjia/zig-analyzer#installation"
+    }
+  ],
+  "contributes": {
+    "languageServers": [{ "language": "zig", "command": "zig-analyzer" }]
+  }
+}

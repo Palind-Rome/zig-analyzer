@@ -1,0 +1,71 @@
+# zig-analyzer
+
+English · [简体中文](README.zh-CN.md)
+
+Starts the [zig-analyzer](https://github.com/jinzhongjia/zig-analyzer) language server for Zig and
+ZON files: completion, diagnostics from the compiler, go to definition, find references, rename,
+hover, signature help, inlay hints, code actions, semantic highlighting, and formatting. The
+official Zig plugin (`winc.zig`) adds build, run, and test commands and works alongside this one.
+
+## Requirements
+
+- Winc 0.3.601 or later, with the Language Servers module turned on.
+- The `zig-analyzer` server in `PATH`. The plugin starts only this program.
+  - macOS and Linux: `brew install jinzhongjia/tap/zig-analyzer`
+  - Windows: `scoop bucket add jin https://github.com/jinzhongjia/scoop-bucket`, then
+    `scoop install jin/zig-analyzer`
+  - Arch Linux: `zig-analyzer-bin` from the AUR
+  - Or a release archive from [GitHub](https://github.com/jinzhongjia/zig-analyzer/releases)
+- Zig 0.17.0 or 0.17.1 in `PATH`. A project with `build.zig` is not loaded with another version;
+  files outside a project still get single-file analysis.
+
+When the server is missing, the status bar says it was not found, and the plugin page links to the
+installation guide.
+
+## Usage
+
+Open the folder that contains `build.zig` and then a Zig file. Winc gives the server the opened
+folder as its workspace, so the project is loaded only when its `build.zig` is in that folder. A
+project in a subfolder (for example `app/build.zig` in a repository) needs that subfolder opened
+on its own.
+
+## Settings
+
+Settings go in Winc's `config.json` under `lsp.servers`, keyed `zig-analyzer`. They have the
+structure of [`zig-analyzer.default.zon`](https://github.com/jinzhongjia/zig-analyzer/blob/main/zig-analyzer.default.zon),
+written as JSON: `.build = .{ .args = .{"-Dfoo"} }` becomes `{ "build": { "args": ["-Dfoo"] } }`.
+
+```json
+{
+  "lsp": {
+    "servers": {
+      "zig-analyzer": {
+        "settings": {
+          "zig-analyzer": {
+            "build": { "args": ["-Dtarget=aarch64-linux"] }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+`settings` is sent to the running server when it changes. Options that only take effect at start,
+such as `zig.path` and `log`, can go in `initializationOptions` instead (without the
+`zig-analyzer` wrapper), which restarts the server. A project's `.winc/config.json` accepts the same
+`settings` and `initializationOptions`, and Winc asks before starting the server with them. For
+settings shared through the repository, a `zig-analyzer.zon` in the project root takes precedence
+over the editor's.
+
+## Known limits
+
+- The server's own views (status, file status, syntax tree, module graph) are not available:
+  plugins cannot send custom requests.
+- The plugin does not install the server; use one of the commands above.
+
+## Source
+
+This plugin is developed in
+[`editors/winc`](https://github.com/jinzhongjia/zig-analyzer/tree/main/editors/winc) of the
+zig-analyzer repository. Report issues there.
