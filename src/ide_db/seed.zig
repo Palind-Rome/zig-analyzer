@@ -73,13 +73,22 @@ pub const Refiner = struct {
     loaded: u8 = 0,
     stage_ends: [3]usize = @splat(0),
     loop_regions: ?[]const Region = null,
+    definition_sites: ?[]DefinitionSite = null,
 
     const Variant = struct {
         res: ?*const infer.Result = null,
         inst: ?Index = null,
         origin: ?Found = null,
         presentation: ?Seed = null,
+        definition_active: ?bool = null,
         loops: std.ArrayList(LoopResults) = .empty,
+    };
+    const DefinitionSite = struct {
+        owner: hir.OwnerKey,
+        item: u32,
+        rel: u32,
+        body: ?*const Body = null,
+        abstract: ?*const infer.Result = null,
     };
     const LoopResults = struct {
         region: Region,
@@ -141,8 +150,45 @@ pub const Refiner = struct {
         return out;
     }
 
+    fn definitionSites(f: *Refiner) resolve.Error![]DefinitionSite {
+        if (f.definition_sites) |cached| return cached;
+        var out: std.ArrayList(DefinitionSite) = .empty;
+        const tree = try f.r.itemTree(f.owner.file);
+        var cur = tree.itemOf(f.owner.item) orelse {
+            f.definition_sites = &.{};
+            return &.{};
+        };
+        while (true) {
+            const parent = tree.containers[tree.items[cur].container].parent_item orelse break;
+            const node = try f.r.itemNode(f.owner.file, parent) orelse break;
+            if (node.offset > f.node_offset) break;
+            try out.append(f.r.arena, .{
+                .owner = try f.r.ownerKey(f.owner.file, parent),
+                .item = parent,
+                .rel = f.node_offset - node.offset,
+            });
+            cur = parent;
+        }
+        f.definition_sites = out.items;
+        return out.items;
+    }
+
+    fn definitionActive(f: *Refiner, inst: ?Index) resolve.Error!bool {
+        if (inst == null) return true;
+        for (try f.definitionSites()) |*site| {
+            if (site.body == null) site.body = try f.r.ctx.get(hir.ItemBody, site.owner);
+            if (site.abstract == null) site.abstract = try f.r.ctx.get(queries.Infer, .{ .owner = site.owner, .mode = .full });
+            const normalized = try queries.normalizeInst(f.r, f.owner.file, site.item, inst);
+            const res = try f.r.ctx.get(queries.Infer, .{ .owner = site.owner, .mode = .full, .inst = normalized });
+            if (inactiveUnder(site.body.?, site.abstract.?, res, site.rel)) return false;
+        }
+        return true;
+    }
+
     fn tryVariant(f: *Refiner, candidate: *Variant, rel: u32, subject: ?Subject, fallback: *?Seed) resolve.Error!?Seed {
         const ip = f.r.ctx.db.env.ip;
+        if (candidate.definition_active == null) candidate.definition_active = try f.definitionActive(candidate.inst);
+        if (!candidate.definition_active.?) return null;
         const res = candidate.res orelse blk: {
             const inferred = try f.r.ctx.get(queries.Infer, .{ .owner = f.owner, .mode = .full, .inst = candidate.inst });
             candidate.res = inferred;

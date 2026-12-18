@@ -6216,6 +6216,55 @@ test "inlay hints: container member declarations" {
     try testing.expectEqualStrings(text, try inlaid(&w, file, text, .{ .parameters = false, .field_types = false, .types = false, .type_values = true }));
 }
 
+test "inlay hints: declaration seeds match the branch defining their container" {
+    const text =
+        \\fn Pick(comptime T: type) type {
+        \\    return if (T == u8) u8 else []const u8;
+        \\}
+        \\fn Wrap(comptime T: type) type {
+        \\    if (T == u8) {
+        \\        return struct {
+        \\            const x = @as(Pick(T), undefined);
+        \\        };
+        \\    } else {
+        \\        return struct {
+        \\            const x = @as(Pick(T), undefined);
+        \\        };
+        \\    }
+        \\}
+        \\test {
+        \\    _ = Wrap(u8);
+        \\    _ = Wrap(u16);
+        \\}
+        \\
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const file = (try w.add("/p/main.zig", text)).file;
+    try testing.expectEqualStrings(
+        \\fn Pick(comptime T: type) type {
+        \\    return if (T == u8) u8 else []const u8;
+        \\}
+        \\fn Wrap(comptime T: type) type {
+        \\    if (T == u8) {
+        \\        return struct {
+        \\            const x: u8 = @as(Pick(T), undefined);
+        \\        };
+        \\    } else {
+        \\        return struct {
+        \\            const x: []const u8 = @as(Pick(T), undefined);
+        \\        };
+        \\    }
+        \\}
+        \\test {
+        \\    _ = Wrap(u8);
+        \\    _ = Wrap(u16);
+        \\}
+        \\
+    , try inlaid(&w, file, text, .{ .parameters = false, .field_types = false }));
+}
+
 /// Inserts the hints at their positions in the source: a parameter name hint is followed by a
 /// space, as shown in the editor
 fn inlaid(w: *World, file: FileId, text: []const u8, opts: inlay_hints.Options) ![]const u8 {
