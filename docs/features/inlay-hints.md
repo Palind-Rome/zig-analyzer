@@ -6,8 +6,8 @@ Inlay hints are based on inference results and name resolution. How types are sh
 
 | Option | Default | Effect |
 |---|---|---|
-| `inlay_hints.types` | on | Inferred types of local variables without an annotation |
-| `inlay_hints.type_values` | off | `: type` for local variables and captures whose value is a type; hidden when `types` is off |
+| `inlay_hints.types` | on | Inferred types of declarations without an annotation: container members (top level and inside containers) and local variables |
+| `inlay_hints.type_values` | off | `: type` for declarations and captures whose value is a type (`const S = struct {...}`, `const std = @import("std")`, `const T = u8`); hidden when `types` is off |
 | `inlay_hints.capture_types` | on | Types of captures (`\|x\|`, `\|*p\|`, `\|v, i\|`, `\|err\|`); hidden when `types` is off |
 | `inlay_hints.field_types` | on | Field types in initializers; anonymous initializers without a result type get none |
 | `inlay_hints.anonymous_containers` | off | Also show type hints containing an anonymous container |
@@ -19,6 +19,7 @@ Inlay hints are based on inference results and name resolution. How types are sh
 
 ## Behavior
 
+- **Declarations**: container members and local variables follow the same rules. A value that is a type is decided by its type `type`, not by the kind of container, so a struct used as a namespace and an imported file are included. Functions, fields, and declarations with an annotation get none. A member of a container in a generic function body follows the rules of generic bodies.
 - **Captures** (`|x|`, `|*p|`, `|v, i|`, `|err|`) get type hints like local variables, in `if`, `while`, `for`, `switch` prongs and `catch`; `|_|` gets none, and captures whose value is a type get one only with `type_values`. A heterogeneous `inline` loop (`inline for (.{ @as(u8, 1), @as(u16, 2) })`) has no single type and gets none. Captures in a generic body follow the same rules as local variables.
 - **Generic bodies**: when a type cannot be inferred, a call-site instance is used, and the tooltip names the call.
 - **Calls through function values** take names from the `fn (...)` type of the value's declaration or the function it is initialized with, the same as signature help.

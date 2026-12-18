@@ -1,7 +1,9 @@
-//! inlay hints: types of local variables and captures without a type annotation; types of fields
-//! in initializers; parameter names at call sites (including builtin calls).
+//! inlay hints: types of declarations (container members and local variables) and captures without
+//! a type annotation; types of fields in initializers; parameter names at call sites (including
+//! builtin calls).
 
 const std = @import("std");
+const ast = @import("../syntax/ast.zig");
 const resolve = @import("../names/resolve.zig");
 const Resolver = resolve.Resolver;
 const context = @import("context.zig");
@@ -25,7 +27,7 @@ pub const Hint = struct {
 /// The `inlay_hints.*` configuration
 pub const Options = struct {
     types: bool = true,
-    /// `: type` for local variables and captures whose value is a type; likewise not shown when
+    /// `: type` for declarations and captures whose value is a type; likewise not shown when
     /// `types` is off
     type_values: bool = false,
     /// Types of captures (`|x|`, `|*p|`, `|v, i|`, `|err|`); likewise not shown when `types` is off
@@ -60,6 +62,7 @@ pub fn inlayHints(r: *Resolver, file: FileId, start: u32, end: u32, opts: Option
         const a = try context.atSeeded(r, file, range.start, false) orelse continue;
         // Nested members are handled on their own: only hints whose innermost owner is this member
         if (a.item != i) continue;
+        if (opts.types) try declHint(r, a, start, end, opts, &out);
         try bodyHints(r, a, start, end, opts, &out);
     }
     std.mem.sort(Hint, out.items, {}, struct {
@@ -68,6 +71,31 @@ pub fn inlayHints(r: *Resolver, file: FileId, start: u32, end: u32, opts: Option
         }
     }.lt);
     return out.items;
+}
+
+/// Type after the name of a container member `const` / `var` without a type annotation, the same
+/// as a local variable
+fn declHint(r: *Resolver, a: context.At, start: u32, end: u32, opts: Options, out: *std.ArrayList(Hint)) resolve.Error!void {
+    const tree = try r.itemTree(a.file);
+    switch (tree.items[a.item].kind) {
+        .@"const", .@"var" => {},
+        else => return,
+    }
+    if (a.body.type_expr != null) return;
+    const name = (ast.cast(ast.VarDecl, a.node) orelse return).name() orelse return;
+    const at = name.range().end;
+    if (at < start or at > end) return;
+    // As for local variables, a call-site instance is used only when the type is unknown
+    const abstract = try r.ctx.get(queries.DeclType, .{ .owner = a.owner });
+    var tv = abstract;
+    var tooltip: ?[]const u8 = null;
+    if (abstract.ty == .unknown) if (a.seeded) |s| {
+        tv = try r.ctx.get(queries.DeclType, .{ .owner = a.owner, .inst = try queries.declInst(r, a.file, a.item, s.inst) });
+        if (tv.ty != .unknown) tooltip = try seedNote(r, s);
+    };
+    if (tv.ty == .unknown or (tv.ty == .type_type and !opts.type_values)) return;
+    const label = try typeLabel(r, tv.ty, opts) orelse return;
+    try out.append(r.arena, .{ .offset = at, .label = label, .kind = .type, .tooltip = tooltip });
 }
 
 fn bodyHints(r: *Resolver, a: context.At, start: u32, end: u32, opts: Options, out: *std.ArrayList(Hint)) resolve.Error!void {

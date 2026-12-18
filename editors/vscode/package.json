@@ -303,12 +303,12 @@
         "zig-analyzer.inlay_hints.types": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Inferred types of local variables without a type annotation."
+          "markdownDescription": "Inferred types of declarations (container members and local variables) without a type annotation."
         },
         "zig-analyzer.inlay_hints.type_values": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "`: type` hints for local variables and captures whose value is a type. Needs `#zig-analyzer.inlay_hints.types#`."
+          "markdownDescription": "`: type` hints for declarations and captures whose value is a type (structs, imports, type aliases, ...). Needs `#zig-analyzer.inlay_hints.types#`."
         },
         "zig-analyzer.inlay_hints.capture_types": {
           "type": "boolean",
