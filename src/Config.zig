@@ -86,7 +86,7 @@ debounce_ms: u32 = 50,
 inactive_code: bool = false,
 /// inlay hints: inferred types
 inlay_types: bool = true,
-/// inlay hints: `: type` for local variables and captures whose value is a type (likewise not
+/// inlay hints: `: type` for declarations and captures whose value is a type (likewise not
 /// shown when `inlay_types` is disabled)
 inlay_type_values: bool = false,
 /// inlay hints: types of captures (`|x|`, `|*p|`, `|v, i|`, `|err|`) (likewise not shown when

@@ -2143,7 +2143,7 @@ test "inlay hint settings apply to requests and refresh the client when they cha
     try testing.expect(refreshes(&h) > before);
     try testing.expectEqualStrings("n: : u32 : u32", try labels(&h));
 
-    // type_values alone adds the hints of bindings whose value is a type
+    // type_values alone adds the hints of declarations and bindings whose value is a type
     before = refreshes(&h);
     try h.notify("workspace/didChangeConfiguration", .{ .settings = .{ .@"zig-analyzer" = .{ .inlay_hints = .{
         .types = true,
@@ -2154,7 +2154,7 @@ test "inlay hint settings apply to requests and refresh the client when they cha
     } } } });
     _ = try h.request("zig-analyzer/waitIdle", {});
     try testing.expect(refreshes(&h) > before);
-    try testing.expectEqualStrings("n: : u32 : u32 : type", try labels(&h));
+    try testing.expectEqualStrings(": type n: : u32 : u32 : type", try labels(&h));
     _ = try h.request("shutdown", {});
     try h.notify("exit", {});
 }

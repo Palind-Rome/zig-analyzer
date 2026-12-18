@@ -6147,6 +6147,124 @@ test "inlay hints: type values" {
     try testing.expectEqualStrings(text, try inlaid(&w, file, text, .{ .parameters = false, .types = false, .type_values = true }));
 }
 
+test "inlay hints: container member declarations" {
+    const text =
+        \\const other = @import("other.zig");
+        \\const max = 1024;
+        \\const limit: u32 = 8;
+        \\var count = @as(u16, 0);
+        \\const S1 = struct {
+        \\    a: usize,
+        \\    const S2 = struct { a: usize };
+        \\    const zero = S2{ .a = 0 };
+        \\};
+        \\const Alias = S1;
+        \\fn List(comptime T: type) type {
+        \\    return struct { const Elem = T; const size = @sizeOf(T); };
+        \\}
+        \\fn f() void {
+        \\    const S3 = struct {};
+        \\    _ = S3;
+        \\}
+        \\
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try w.add("/p/other.zig", "pub const x = 1;\n");
+    const file = (try w.add("/p/main.zig", text)).file;
+    try testing.expectEqualStrings(
+        \\const other = @import("other.zig");
+        \\const max: comptime_int = 1024;
+        \\const limit: u32 = 8;
+        \\var count: u16 = @as(u16, 0);
+        \\const S1 = struct {
+        \\    a: usize,
+        \\    const S2 = struct { a: usize };
+        \\    const zero: S2 = S2{ .a = 0 };
+        \\};
+        \\const Alias = S1;
+        \\fn List(comptime T: type) type {
+        \\    return struct { const Elem = T; const size: comptime_int = @sizeOf(T); };
+        \\}
+        \\fn f() void {
+        \\    const S3 = struct {};
+        \\    _ = S3;
+        \\}
+        \\
+    , try inlaid(&w, file, text, .{ .parameters = false, .field_types = false }));
+    try testing.expectEqualStrings(
+        \\const other: type = @import("other.zig");
+        \\const max: comptime_int = 1024;
+        \\const limit: u32 = 8;
+        \\var count: u16 = @as(u16, 0);
+        \\const S1: type = struct {
+        \\    a: usize,
+        \\    const S2: type = struct { a: usize };
+        \\    const zero: S2 = S2{ .a = 0 };
+        \\};
+        \\const Alias: type = S1;
+        \\fn List(comptime T: type) type {
+        \\    return struct { const Elem: type = T; const size: comptime_int = @sizeOf(T); };
+        \\}
+        \\fn f() void {
+        \\    const S3: type = struct {};
+        \\    _ = S3;
+        \\}
+        \\
+    , try inlaid(&w, file, text, .{ .parameters = false, .field_types = false, .type_values = true }));
+    try testing.expectEqualStrings(text, try inlaid(&w, file, text, .{ .parameters = false, .field_types = false, .types = false, .type_values = true }));
+}
+
+test "inlay hints: declaration seeds match the branch defining their container" {
+    const text =
+        \\fn Pick(comptime T: type) type {
+        \\    return if (T == u8) u8 else []const u8;
+        \\}
+        \\fn Wrap(comptime T: type) type {
+        \\    if (T == u8) {
+        \\        return struct {
+        \\            const x = @as(Pick(T), undefined);
+        \\        };
+        \\    } else {
+        \\        return struct {
+        \\            const x = @as(Pick(T), undefined);
+        \\        };
+        \\    }
+        \\}
+        \\test {
+        \\    _ = Wrap(u8);
+        \\    _ = Wrap(u16);
+        \\}
+        \\
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const file = (try w.add("/p/main.zig", text)).file;
+    try testing.expectEqualStrings(
+        \\fn Pick(comptime T: type) type {
+        \\    return if (T == u8) u8 else []const u8;
+        \\}
+        \\fn Wrap(comptime T: type) type {
+        \\    if (T == u8) {
+        \\        return struct {
+        \\            const x: u8 = @as(Pick(T), undefined);
+        \\        };
+        \\    } else {
+        \\        return struct {
+        \\            const x: []const u8 = @as(Pick(T), undefined);
+        \\        };
+        \\    }
+        \\}
+        \\test {
+        \\    _ = Wrap(u8);
+        \\    _ = Wrap(u16);
+        \\}
+        \\
+    , try inlaid(&w, file, text, .{ .parameters = false, .field_types = false }));
+}
+
 /// Inserts the hints at their positions in the source: a parameter name hint is followed by a
 /// space, as shown in the editor
 fn inlaid(w: *World, file: FileId, text: []const u8, opts: inlay_hints.Options) ![]const u8 {
