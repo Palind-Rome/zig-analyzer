@@ -99,11 +99,14 @@ run the checks of the registry's CI:
 ```sh
 python3 -m venv .venv && .venv/bin/python -m pip install -r registry/requirements.txt
 .venv/bin/python -m registry check
-GH_TOKEN=$(gh auth token) .venv/bin/python -m registry review --incremental
+git worktree add --detach ../base origin/main
+(cd ../base && GH_TOKEN=$(gh auth token) "$dir/winc-registry/.venv/bin/python" -m registry review \
+  --incremental --candidate "$dir/winc-registry/plugins")
 ```
 
-`review --incremental` downloads the pinned commit and checks its manifest and files; it must list
-the plugin with the old and the new version. `check --upstream` is not a substitute: it also needs a
+`review` downloads the pinned commit, checks its manifest and files, and compares the registration
+with the unchanged one in `../base`; its table must list only this plugin, with the old and the new
+version. `check --upstream` is not a substitute: it also needs a
 cache of the official plugins.
 
 ## 6. Open the registry pull request
