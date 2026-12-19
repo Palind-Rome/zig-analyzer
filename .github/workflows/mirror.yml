@@ -1,10 +1,10 @@
 name: Mirror editor plugins
 
-# The Neovim and Vim plugins are developed in editors/nvim and editors/vim, and the Emacs package
-# in editors/emacs, and published as repositories of their own, so that plugin managers install
-# them by name. Each push to main that changes them pushes the history of the directory
-# (`git subtree split`) to the mirror repository. The mirrors are read-only: their history is only
-# ever extended by this workflow.
+# The Neovim and Vim plugins are developed in editors/nvim and editors/vim, the Emacs package in
+# editors/emacs, and the Winc plugin in editors/winc, and published as repositories of their own, so
+# that plugin managers install them by name and Winc's plugin registry can pin a commit. Each push
+# to main that changes them pushes the history of the directory (`git subtree split`) to the mirror
+# repository. The mirrors are read-only: their history is only ever extended by this workflow.
 
 on:
   push:
@@ -13,6 +13,7 @@ on:
       - editors/nvim/**
       - editors/vim/**
       - editors/emacs/**
+      - editors/winc/**
       - .github/workflows/mirror.yml
   workflow_dispatch:
 
@@ -38,6 +39,9 @@ jobs:
           - dir: editors/emacs
             repo: jinzhongjia/zig-analyzer.el
             secret: EMACS_MIRROR_DEPLOY_KEY
+          - dir: editors/winc
+            repo: jinzhongjia/zig-analyzer.winc
+            secret: WINC_MIRROR_DEPLOY_KEY
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
