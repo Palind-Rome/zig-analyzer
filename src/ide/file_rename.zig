@@ -157,7 +157,16 @@ const Scan = struct {
         if (is_import and !isSource(t.new)) return;
         // A string that names no file may name a module of a project that is not loaded
         if (!t.moved and !s.exists(t.old)) return;
-        if (try s.replacement(lit, s.new_dir, t)) |edit| try s.out.append(s.r.arena, edit);
+        var edit = try s.replacement(lit, s.new_dir, t) orelse return;
+        // The new path must not be the name of such a module either: `./` makes it a path only
+        if (try s.r.ctx.get(ModuleGraph.Input, {})) |graph| {
+            const path = std.zig.string_literal.parseAlloc(s.r.arena, edit.text) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidLiteral => unreachable,
+            };
+            if (graph.importTarget(s.file, path) != null) edit.text = try std.fmt.allocPrint(s.r.arena, "\"./{s}", .{edit.text[1..]});
+        }
+        try s.out.append(s.r.arena, edit);
     }
 
     fn buildCall(s: *Scan, call: ast.CallExpr) resolve.Error!void {
@@ -289,7 +298,10 @@ pub fn newPath(a: Allocator, known: []const u8, old: []const u8, new: []const u8
     }
     const rest = old[common..];
     if (common == 0 or !std.ascii.endsWithIgnoreCase(known, rest)) return new;
-    return std.mem.concat(a, u8, &.{ known[0 .. known.len - rest.len], new[common..] });
+    // `rest` starts at a directory or file name: it must not match the end of a longer name
+    const kept = known.len - rest.len;
+    if (kept == 0 or !std.fs.path.isSep(known[kept - 1])) return new;
+    return std.mem.concat(a, u8, &.{ known[0..kept], new[common..] });
 }
 
 test newPath {
@@ -300,5 +312,7 @@ test newPath {
     try std.testing.expectEqualStrings(native("/w/b.zig"), try newPath(a, native("/w/a.zig"), native("/w/a.zig"), native("/w/b.zig")));
     // `/link` is a symbolic link to `/real`
     try std.testing.expectEqualStrings(native("/real/y/b.zig"), try newPath(a, native("/real/x/a.zig"), native("/link/x/a.zig"), native("/link/y/b.zig")));
+    // `/link/d` is a symbolic link to `/real/real_d`, whose name ends with the name of the link
+    try std.testing.expectEqualStrings(native("/link/e/b.zig"), try newPath(a, native("/real/real_d/a.zig"), native("/link/d/a.zig"), native("/link/e/b.zig")));
     try std.testing.expectEqualStrings(native("/other/b.zig"), try newPath(a, native("/real/x/a.zig"), native("/link/x/a.zig"), native("/other/b.zig")));
 }

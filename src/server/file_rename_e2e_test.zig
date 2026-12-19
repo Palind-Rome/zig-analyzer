@@ -244,6 +244,12 @@ test "willRenameFiles: paths in build scripts" {
         \\build/helper.zig:2:15 "src/main.zig" -> "app/start.zig"
         \\src/main.zig:0:22 "other.zig" -> "../src/other.zig"
     , try moved(&h, &project, &files, &.{.{ "src/main.zig", "app/start.zig" }}));
+    // The new name is also the name of a module, which comes before a file: `./` keeps it a path
+    try testing.expectEqualStrings(
+        \\build.zig:4:70 "src/other.zig" -> "src/named.zig"
+        \\build.zig:6:52 "src/other.zig" -> "src/named.zig"
+        \\src/main.zig:0:22 "other.zig" -> "./named.zig"
+    , try moved(&h, &project, &files, &.{.{ "src/other.zig", "src/named.zig" }}));
     // A helper moves: its paths stay relative to the build root
     try testing.expectEqualStrings(
         \\build.zig:1:23 "build/helper.zig" -> "tools/helper.zig"
