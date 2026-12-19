@@ -51,7 +51,7 @@
 }
 ```
 
-`settings` 修改后会发给正在运行的服务器。只在启动时生效的选项（如 `zig.path` 和 `log`）可以写在
+`settings` 修改后会发给正在运行的服务器。`zig.path` 只在服务器启动时生效，可以写在
 `initializationOptions` 中（不加 `zig-analyzer` 这一层），修改后服务器会重新启动。项目的
 `.winc/config.json` 也接受同样的 `settings` 和 `initializationOptions`，Winc 会在用它们启动服务器
 前询问。要随仓库共享设置，可以在项目根目录放 `zig-analyzer.zon`，它优先于编辑器的设置。

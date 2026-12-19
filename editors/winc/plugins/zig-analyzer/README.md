@@ -54,9 +54,9 @@ written as JSON: `.build = .{ .args = .{"-Dfoo"} }` becomes `{ "build": { "args"
 }
 ```
 
-`settings` is sent to the running server when it changes. Options that only take effect at start,
-such as `zig.path` and `log`, can go in `initializationOptions` instead (without the
-`zig-analyzer` wrapper), which restarts the server. A project's `.winc/config.json` accepts the same
+`settings` is sent to the running server when it changes. `zig.path` takes effect only when the
+server starts, so it can go in `initializationOptions` instead (without the `zig-analyzer`
+wrapper), which restarts the server. A project's `.winc/config.json` accepts the same
 `settings` and `initializationOptions`, and Winc asks before starting the server with them. For
 settings shared through the repository, a `zig-analyzer.zon` in the project root takes precedence
 over the editor's.
