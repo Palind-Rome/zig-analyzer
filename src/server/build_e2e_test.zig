@@ -402,6 +402,91 @@ test "build integration: @import(\"root\") in a test compilation with a custom t
     try testing.expectEqualSlices(i64, &.{4}, try s.inactiveLines(helper_uri));
 }
 
+test "build integration: a custom test runner resolves module and relative imports" {
+    const build =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const mod = b.addModule("my-mod", .{ .root_source_file = b.path("root.zig"), .target = b.standardTargetOptions(.{}) });
+        \\    const tests = b.addTest(.{
+        \\        .root_module = mod,
+        \\        .test_runner = .{ .path = b.path("runner.zig"), .mode = .simple },
+        \\    });
+        \\    tests.root_module.addImport("my-mod", mod);
+        \\    b.step("check", "Check").dependOn(&tests.step);
+        \\}
+        \\
+    ;
+    const runner =
+        \\const std = @import("std");
+        \\const mod = @import("my-mod");
+        \\const helper = @import("runner_helper.zig");
+        \\const zon = @import("data.zon");
+        \\pub fn main() void {
+        \\    std.debug.print("{s} {s} {s}\n", .{ mod.str, helper.str, zon.value });
+        \\}
+        \\fn probe() void {
+        \\    _ = mod.
+        \\}
+        \\
+    ;
+    var s: Session = undefined;
+    try s.start(&.{
+        .{ .path = "build.zig", .text = build },
+        .{ .path = "runner.zig", .text = runner },
+        .{ .path = "root.zig", .text = "pub const str = \"Hello World!\";\ntest {}\n" },
+        .{ .path = "runner_helper.zig", .text = "pub const str = \"helper\";\n" },
+        .{ .path = "data.zon", .text = ".{ .value = \"zon\" }\n" },
+    },
+        \\{}
+    );
+    defer s.finish();
+    const runner_uri = try s.open("runner.zig", runner);
+    try s.waitIdle();
+
+    try testing.expectEqualStrings("root.zig:0", try s.definition(runner_uri, runner, "\"my-mod\""));
+    try testing.expectEqualStrings("runner_helper.zig:0", try s.definition(runner_uri, runner, "\"runner_helper.zig\""));
+    try testing.expectEqualStrings("data.zon:0", try s.definition(runner_uri, runner, "\"data.zon\""));
+    try testing.expectEqualStrings("root.zig:0", try s.definition(runner_uri, runner, "str,"));
+    const labels = try s.completion(runner_uri, runner, "_ = mod.");
+    try testing.expect(contains(labels, "str"));
+}
+
+test "build integration: a generated custom test runner resolves module imports" {
+    const build =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const mod = b.addModule("my-mod", .{ .root_source_file = b.path("root.zig"), .target = b.standardTargetOptions(.{}) });
+        \\    const write_files = b.addWriteFiles();
+        \\    const runner = write_files.add("runner.zig",
+        \\        "const mod = @import(\"my-mod\");\n" ++
+        \\        "pub fn main() void {\n" ++
+        \\        "    _ = mod.str;\n" ++
+        \\        "}\n"
+        \\    );
+        \\    const tests = b.addTest(.{
+        \\        .root_module = mod,
+        \\        .test_runner = .{ .path = runner, .mode = .simple },
+        \\    });
+        \\    tests.root_module.addImport("my-mod", mod);
+        \\    b.step("check", "Check").dependOn(&tests.step);
+        \\}
+        \\
+    ;
+    const root = "pub const str = \"Hello World!\";\ntest {}\n";
+    var s: Session = undefined;
+    try s.start(&.{
+        .{ .path = "build.zig", .text = build },
+        .{ .path = "root.zig", .text = root },
+    }, "{}");
+    defer s.finish();
+    const root_uri = try s.open("root.zig", root);
+    try s.waitIdle();
+
+    // The generated runner is never opened; reaching it through the compile set is what indexes
+    // its use of `str`
+    try testing.expect(std.mem.indexOf(u8, try s.references(root_uri, root, "str"), "runner.zig:2") != null);
+}
+
 const lib_dir_build =
     \\const std = @import("std");
     \\pub fn build(b: *std.Build) void {

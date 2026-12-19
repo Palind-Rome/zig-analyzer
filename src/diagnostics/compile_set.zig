@@ -93,14 +93,18 @@ pub fn compute(gpa: Allocator, model: *const ProjectModel, compile_steps: []cons
         // `@import("root")` depends on the compile step, so compile steps are traversed separately
         visited.clearRetainingCapacity();
         try stack.append(gpa, .{ .file = try resolver.intern(root_file), .module = root_module });
-        // The target of `@import("root")`. The test runner of a test compilation is a module of
-        // its own that imports only std, builtin and root, as the standard library does
-        const root: ?Node = switch (compile.root) {
-            .module => .{ .file = try resolver.intern(root_file), .module = root_module },
-            .test_runner => |path| .{ .file = try resolver.intern(path), .module = std_module },
-            .unknown => null,
-        };
-        if (compile.root == .test_runner) try stack.append(gpa, root.?);
+        // The target of `@import("root")`. A custom test runner is a module of its own with
+        // the import table of the compilation's root module; the default runner is traversed
+        // with the standard library, as its own imports are only std, builtin and root
+        const root: ?Node = if (model.rootFileOf(step)) |path| .{
+            .file = try resolver.intern(path),
+            .module = switch (compile.root) {
+                .module => root_module,
+                .default_test_runner => std_module,
+                .custom_test_runner => |module| module,
+            },
+        } else null;
+        if (compile.root != .module) if (root) |r| try stack.append(gpa, r);
         // The standard library (of the compilation's lib directory) is always part of the
         // compilation (the entry point start.zig is in it), even if user code does not import std
         const std_node: Node = .{ .file = try resolver.intern(model.stdRootOf(step)), .module = std_module };
@@ -476,7 +480,7 @@ test "@import(\"root\") in a test compilation reaches the test runner" {
     var modules = [_]ProjectModel.Module{.{ .root_file = native("/p/src/root.zig"), .imports = &.{} }};
     const steps = [_]ProjectModel.Step{.{ .name = "test", .kind = .{ .compile = .{
         .root_module = 0,
-        .root = .{ .test_runner = native("/zig/compiler/test_runner.zig") },
+        .root = .{ .default_test_runner = native("/zig/compiler/test_runner.zig") },
     } }, .deps = &.{} }};
     const model: ProjectModel = .{ .arena = .{}, .build_root = native("/p"), .std_root = native("/zig/std/std.zig"), .steps = &steps, .modules = &modules, .default_step = 0 };
 
@@ -489,12 +493,53 @@ test "@import(\"root\") in a test compilation reaches the test runner" {
 
     var r = try compute(gpa, &model, &.{0}, &fs);
     defer r.deinit(gpa);
-    // The runner is compiled as a module of its own, and `root` never reaches the user's root
-    // file in another module
+    // `root` never reaches the user's root file in another module
     const runner = r.files.get(try fs.intern(native("/zig/compiler/test_runner.zig"))).?;
     try testing.expectEqual(std_module, runner.module);
     try testing.expectEqual(0, r.files.get(try fs.intern(native("/p/src/root.zig"))).?.module);
     try testing.expectEqual(0, r.others.count());
+}
+
+test "a test runner uses the root module imports and its own module directory" {
+    const gpa = testing.allocator;
+    const root_imports = [_]ProjectModel.Import{
+        .{ .name = "my-mod", .module = 0 },
+        .{ .name = "dep", .module = 1 },
+    };
+    var modules = [_]ProjectModel.Module{
+        .{ .root_file = native("/p/src/root.zig"), .imports = &root_imports },
+        .{ .root_file = native("/p/dep/dep.zig"), .imports = &.{} },
+        .{ .root_file = native("/p/runner/test_runner.zig"), .imports = &root_imports },
+    };
+    const steps = [_]ProjectModel.Step{.{ .name = "test", .kind = .{ .compile = .{
+        .root_module = 0,
+        .root = .{ .custom_test_runner = 2 },
+    } }, .deps = &.{} }};
+    const model: ProjectModel = .{ .arena = .{}, .build_root = native("/p"), .std_root = native("/zig/std/std.zig"), .steps = &steps, .modules = &modules, .default_step = 0 };
+
+    var fs: FakeFs = .{};
+    defer fs.deinit();
+    try fs.files.put(gpa, native("/p/src/root.zig"), &.{});
+    try fs.files.put(gpa, native("/p/dep/dep.zig"), &.{});
+    try fs.files.put(gpa, native("/p/runner/test_runner.zig"), &.{ "my-mod", "dep", "helper.zig", "data.zon", "../outside.zig", "root" });
+    try fs.files.put(gpa, native("/p/runner/helper.zig"), &.{});
+    try fs.files.put(gpa, native("/p/runner/data.zon"), &.{});
+    try fs.files.put(gpa, native("/p/outside.zig"), &.{});
+    try fs.files.put(gpa, native("/zig/std/std.zig"), &.{});
+
+    var r = try compute(gpa, &model, &.{0}, &fs);
+    defer r.deinit(gpa);
+    const membership = struct {
+        fn of(res: *const Result, f: *FakeFs, path: []const u8) !Membership {
+            return res.files.get(try f.intern(path)).?;
+        }
+    }.of;
+    try testing.expectEqual(Membership{ .module = 2, .step = 0 }, try membership(&r, &fs, native("/p/runner/test_runner.zig")));
+    try testing.expectEqual(Membership{ .module = 2, .step = 0 }, try membership(&r, &fs, native("/p/runner/helper.zig")));
+    try testing.expectEqual(Membership{ .module = 2, .step = 0 }, try membership(&r, &fs, native("/p/runner/data.zon")));
+    try testing.expectEqual(Membership{ .module = 0, .step = 0 }, try membership(&r, &fs, native("/p/src/root.zig")));
+    try testing.expectEqual(Membership{ .module = 1, .step = 0 }, try membership(&r, &fs, native("/p/dep/dep.zig")));
+    try testing.expect(!r.contains(try fs.intern(native("/p/outside.zig"))));
 }
 
 test "std and root are resolved for each compile step" {
@@ -511,7 +556,7 @@ test "std and root are resolved for each compile step" {
         .{ .name = "b", .kind = .{ .compile = .{
             .root_module = 1,
             .std_root = native("/zig2/std/std.zig"),
-            .root = .{ .test_runner = native("/zig2/compiler/test_runner.zig") },
+            .root = .{ .default_test_runner = native("/zig2/compiler/test_runner.zig") },
         } }, .deps = &.{} },
     };
     const model: ProjectModel = .{ .arena = .{}, .build_root = native("/p"), .std_root = native("/zig/std/std.zig"), .steps = &steps, .modules = &modules, .default_step = 0 };
@@ -570,12 +615,15 @@ fn computeWithoutReuse(gpa: Allocator, model: *const ProjectModel, compile_steps
         const root_file = model.modules[root_module].root_file orelse continue;
         visited.clearRetainingCapacity();
         try stack.append(gpa, .{ .file = try resolver.intern(root_file), .module = root_module });
-        const root: ?Node = switch (compile.root) {
-            .module => .{ .file = try resolver.intern(root_file), .module = root_module },
-            .test_runner => |path| .{ .file = try resolver.intern(path), .module = std_module },
-            .unknown => null,
-        };
-        if (compile.root == .test_runner) try stack.append(gpa, root.?);
+        const root: ?Node = if (model.rootFileOf(step)) |path| .{
+            .file = try resolver.intern(path),
+            .module = switch (compile.root) {
+                .module => root_module,
+                .default_test_runner => std_module,
+                .custom_test_runner => |module| module,
+            },
+        } else null;
+        if (compile.root != .module) if (root) |r| try stack.append(gpa, r);
         const std_node: Node = .{ .file = try resolver.intern(model.stdRootOf(step)), .module = std_module };
         try stack.append(gpa, std_node);
 
@@ -642,7 +690,7 @@ test "reusing the standard library closure keeps the result and its order" {
         .{ .name = "app", .kind = .{ .compile = .{ .root_module = 0 } }, .deps = &.{} },
         .{ .name = "test", .kind = .{ .compile = .{
             .root_module = 2,
-            .root = .{ .test_runner = native("/zig/compiler/test_runner.zig") },
+            .root = .{ .default_test_runner = native("/zig/compiler/test_runner.zig") },
         } }, .deps = &.{} },
         .{ .name = "lib", .kind = .{ .compile = .{
             .root_module = 3,

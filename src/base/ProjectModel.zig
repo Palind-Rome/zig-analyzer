@@ -66,17 +66,19 @@ pub const Compile = struct {
     /// test runner, which the compiler makes the root module
     root: Root = .module,
     /// The `builtin.zig` of each module in this compilation, in the order the compiler creates
-    /// them (the root module first)
+    /// them (the main module and its dependencies first, a custom test runner last)
     modules: []const CompileModule = &.{},
     /// The compile step's `error_limit` (`--error-limit`); null for the compiler's default
     error_limit: ?u32 = null,
 
     pub const Root = union(enum) {
         module,
-        /// Absolute path of the test runner
-        test_runner: []const u8,
-        /// The test runner is a file generated during the build
-        unknown,
+        /// Absolute path of the default test runner
+        default_test_runner: []const u8,
+        /// Module of a custom test runner (an index into `modules`): its root file is the runner,
+        /// and it has the import table of `root_module`, matching the module the compiler uses
+        /// for `--test-runner`
+        custom_test_runner: u32,
     };
 };
 
@@ -225,6 +227,17 @@ pub fn stdRootOf(m: *const ProjectModel, step: u32) []const u8 {
     return m.steps[step].kind.compile.std_root orelse m.std_root;
 }
 
+/// The target of `@import("root")` in compile step `step`; null while the path of a generated
+/// custom test runner is not known yet
+pub fn rootFileOf(m: *const ProjectModel, step: u32) ?[]const u8 {
+    const compile = m.steps[step].kind.compile;
+    return switch (compile.root) {
+        .module => m.modules[compile.root_module].root_file,
+        .default_test_runner => |path| path,
+        .custom_test_runner => |module| m.modules[module].root_file,
+    };
+}
+
 /// Records the absolute path of generated file `file` and updates the modules rooted at it;
 /// returns true when the root file of some module changed
 pub fn setGeneratedPath(m: *ProjectModel, gpa: Allocator, file: u32, path: []const u8) Allocator.Error!bool {
@@ -289,8 +302,9 @@ pub fn appendExports(m: *ProjectModel, gpa: Allocator, exports: *const ProjectMo
                     .root_module = base + c.root_module,
                     .std_root = if (c.std_root) |p| try a.dupe(u8, p) else null,
                     .root = switch (c.root) {
-                        .module, .unknown => c.root,
-                        .test_runner => |p| .{ .test_runner = try a.dupe(u8, p) },
+                        .module => .module,
+                        .default_test_runner => |p| .{ .default_test_runner = try a.dupe(u8, p) },
+                        .custom_test_runner => |rm| .{ .custom_test_runner = base + rm },
                     },
                     .modules = compile_modules,
                     .error_limit = c.error_limit,

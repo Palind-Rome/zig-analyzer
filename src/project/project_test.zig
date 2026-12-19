@@ -171,6 +171,82 @@ test "build graph: an imported module inherits the options it does not set from 
     try testing.expectEqualStrings("build-obj", leaf);
 }
 
+test "build graph: a custom test runner is a module with the root module imports" {
+    var model = try loadModel(&.{
+        .{ .path = "build.zig", .text =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const mod = b.addModule("my-mod", .{
+        \\        .root_source_file = b.path("root.zig"),
+        \\        .target = b.standardTargetOptions(.{}),
+        \\    });
+        \\    const tests = b.addTest(.{
+        \\        .root_module = mod,
+        \\        .test_runner = .{ .path = b.path("runner.zig"), .mode = .simple },
+        \\    });
+        \\    tests.root_module.addImport("my-mod", mod);
+        \\    b.step("check", "Check").dependOn(&tests.step);
+        \\}
+        \\
+        },
+        .{ .path = "root.zig", .text = "pub const str = \"Hello World!\";\ntest {}\n" },
+        .{ .path = "runner.zig", .text = "pub fn main() void {}\n" },
+    }, &.{});
+    defer model.deinit(testing.allocator);
+
+    var seen = false;
+    for (model.steps, 0..) |s, si| {
+        if (s.kind != .compile) continue;
+        const compile = s.kind.compile;
+        const runner_module = switch (compile.root) {
+            .custom_test_runner => |module| module,
+            else => continue,
+        };
+        try testing.expect(std.mem.endsWith(u8, model.modules[compile.root_module].root_file.?, "root.zig"));
+        try testing.expect(std.mem.endsWith(u8, model.modules[runner_module].root_file.?, "runner.zig"));
+        try testing.expectEqual(1, model.modules[runner_module].imports.len);
+        try testing.expectEqualStrings("my-mod", model.modules[runner_module].imports[0].name);
+        try testing.expectEqual(compile.root_module, model.modules[runner_module].imports[0].module);
+        try testing.expectEqual(model.builtinOf(@intCast(si), compile.root_module), model.builtinOf(@intCast(si), runner_module));
+        seen = true;
+    }
+    try testing.expect(seen);
+}
+
+test "build graph: the default test runner is not given the root module imports" {
+    var model = try loadModel(&.{
+        .{ .path = "build.zig", .text =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const mod = b.addModule("my-mod", .{
+        \\        .root_source_file = b.path("root.zig"),
+        \\        .target = b.standardTargetOptions(.{}),
+        \\    });
+        \\    const tests = b.addTest(.{ .root_module = mod });
+        \\    tests.root_module.addImport("my-mod", mod);
+        \\    b.step("check", "Check").dependOn(&tests.step);
+        \\}
+        \\
+        },
+        .{ .path = "root.zig", .text = "test {}\n" },
+    }, &.{});
+    defer model.deinit(testing.allocator);
+
+    var seen = false;
+    for (model.steps) |s| {
+        if (s.kind != .compile) continue;
+        const runner = switch (s.kind.compile.root) {
+            .default_test_runner => |path| path,
+            else => continue,
+        };
+        const suffix = "compiler" ++ std.fs.path.sep_str ++ "test_runner.zig";
+        try testing.expect(std.mem.endsWith(u8, runner, suffix));
+        try testing.expectEqual(1, s.kind.compile.modules.len);
+        seen = true;
+    }
+    try testing.expect(seen);
+}
+
 test "build graph: compile steps carry their error limit" {
     // Prevents ignoring `error_limit`, which sets the bit width of error codes
     var model = try loadModel(&.{

@@ -448,10 +448,7 @@ pub fn convert(gpa: Allocator, c: *const Configuration, build_root: []const u8, 
         if (root) |lp| if (try ctx.fetchedPackageRoot(lp)) |p| try package_roots.put(gpa, p, {});
         try modules.append(a, .{
             .root_file = if (root) |lp| try ctx.resolve(lp) else null,
-            .generated_root = if (root) |lp| switch (lp) {
-                .generated => |g| .{ .file = @backingInt(g.index), .up = g.flags.up, .sub_path = try a.dupe(u8, g.sub_path.slice(c)) },
-                else => null,
-            } else null,
+            .generated_root = if (root) |lp| try ctx.generatedRoot(lp) else null,
             .imports = imports,
         });
     }
@@ -462,13 +459,24 @@ pub fn convert(gpa: Allocator, c: *const Configuration, build_root: []const u8, 
     for (module_ids.keys(), own) |id, *o| o.* = try moduleOptions(a, c, &id.get(c));
     var builtins: Builtins = .{};
     defer builtins.index.deinit(gpa);
+    var runner_modules: std.ArrayList(TestRunnerModule) = .empty;
     for (c.steps, steps) |*src, *dst| switch (src.extended.get(c.extra)) {
         .compile => |comp| {
-            dst.kind.compile.modules = try compileBuiltins(gpa, a, c, &comp, &module_ids, own, &builtins);
             // The lib directory the compile step passes as `--zig-lib-dir`
             const lib_dir = if (comp.zig_lib_dir.value) |lp| try ctx.resolve(lp.get(c)) else null;
             if (lib_dir) |dir| dst.kind.compile.std_root = try std.fs.path.join(a, &.{ dir, "std", "std.zig" });
-            if (comp.flags3.kind.isTest()) dst.kind.compile.root = try ctx.testRunner(&comp, lib_dir orelse env.lib_dir);
+            var custom_runner_module: ?u32 = null;
+            if (comp.flags3.kind.isTest()) switch (try ctx.testRunner(&comp, lib_dir orelse env.lib_dir)) {
+                .default => |path| dst.kind.compile.root = .{ .default_test_runner = path },
+                .custom => |runner| {
+                    // The compiler gives a custom runner a copy of the main module's import table
+                    const imports = modules.items[dst.kind.compile.root_module].imports;
+                    const module = try internTestRunnerModule(a, &modules, &runner_modules, dst.kind.compile.root_module, runner.path, runner.generated_root, imports);
+                    custom_runner_module = module;
+                    dst.kind.compile.root = .{ .custom_test_runner = module };
+                },
+            };
+            dst.kind.compile.modules = try compileBuiltins(gpa, a, c, &comp, &module_ids, own, &builtins, custom_runner_module);
             dst.kind.compile.error_limit = comp.error_limit.value;
         },
         else => {},
@@ -658,7 +666,8 @@ const Builtins = struct {
 /// The `builtin.zig` of each module in compilation `comp`, in the order the compiler creates the
 /// modules: depth first along the import tables from the root module, each module taking the
 /// options it does not set from the module it is first reached from. Options of the whole
-/// compilation (output mode, `is_test`, link mode, libc, ...) come from the compile step
+/// compilation (output mode, `is_test`, link mode, libc, ...) come from the compile step. A custom
+/// test runner module comes last with the root module's builtin
 fn compileBuiltins(
     gpa: Allocator,
     a: Allocator,
@@ -667,6 +676,7 @@ fn compileBuiltins(
     ids: *const std.AutoArrayHashMapUnmanaged(Configuration.Module.Index, void),
     own: []const ModuleOptions,
     builtins: *Builtins,
+    custom_runner_module: ?u32,
 ) Allocator.Error![]const ProjectModel.CompileModule {
     // Module → its options in this compilation
     var created: std.AutoArrayHashMapUnmanaged(u32, [option_count]?[]const []const u8) = .empty;
@@ -716,10 +726,10 @@ fn compileBuiltins(
     if (libs.cpp) try wide.append(gpa, "-lc++");
     if (libs.c) try wide.append(gpa, "-lc");
 
-    const result = try a.alloc(ProjectModel.CompileModule, created.count());
+    const result = try a.alloc(ProjectModel.CompileModule, created.count() + @intFromBool(custom_runner_module != null));
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(gpa);
-    for (created.keys(), created.values(), result) |module, options, *out| {
+    for (created.keys(), created.values(), result[0..created.count()]) |module, options, *out| {
         args.clearRetainingCapacity();
         try args.append(gpa, switch (comp.flags3.kind) {
             .exe => "build-exe",
@@ -731,6 +741,10 @@ fn compileBuiltins(
         for (options) |o| if (o) |x| try args.appendSlice(gpa, x);
         try args.appendSlice(gpa, wide.items);
         out.* = .{ .module = module, .builtin = try builtins.intern(gpa, a, args.items) };
+    }
+    if (custom_runner_module) |runner_module| {
+        // The runner inherits the main module's options but is created after its dependencies
+        result[created.count()] = .{ .module = runner_module, .builtin = result[0].builtin };
     }
     return result;
 }
@@ -766,6 +780,59 @@ fn linkedLibs(
         };
     }
     return result;
+}
+
+/// The test runner of a test compilation, as far as the build graph can tell before the build
+const TestRunner = union(enum) {
+    /// Absolute path of the default runner
+    default: []const u8,
+    custom: struct {
+        /// Absolute path; null for a generated file whose path is not known yet
+        path: ?[]const u8,
+        generated_root: ?ProjectModel.GeneratedPath,
+    },
+};
+
+/// A custom test runner module added to the model: the module the compiler compiles the runner
+/// as, rooted at the runner file and with a copy of the main module's import table
+const TestRunnerModule = struct {
+    root_module: u32,
+    path: ?[]const u8,
+    generated_root: ?ProjectModel.GeneratedPath,
+    module: u32,
+};
+
+/// The module of the test runner `path` in a test compilation whose root module is `root_module`;
+/// shared by compilations whose runner and root module are the same
+fn internTestRunnerModule(
+    a: Allocator,
+    modules: *std.ArrayList(ProjectModel.Module),
+    runner_modules: *std.ArrayList(TestRunnerModule),
+    root_module: u32,
+    path: ?[]const u8,
+    generated_root: ?ProjectModel.GeneratedPath,
+    imports: []const ProjectModel.Import,
+) Allocator.Error!u32 {
+    if (path != null or generated_root != null) {
+        for (runner_modules.items) |runner| {
+            if (runner.root_module != root_module) continue;
+            const same_path = if (runner.path) |x| if (path) |y| std.mem.eql(u8, x, y) else false else path == null;
+            if (!same_path) continue;
+            const same_generated = if (runner.generated_root) |x| blk: {
+                const y = generated_root orelse break :blk false;
+                break :blk x.file == y.file and x.up == y.up and std.mem.eql(u8, x.sub_path, y.sub_path);
+            } else generated_root == null;
+            if (same_generated) return runner.module;
+        }
+    }
+    const module: u32 = @intCast(modules.items.len);
+    try modules.append(a, .{
+        .root_file = path,
+        .generated_root = generated_root,
+        .imports = imports,
+    });
+    try runner_modules.append(a, .{ .root_module = root_module, .path = path, .generated_root = generated_root, .module = module });
+    return module;
 }
 
 fn internModule(gpa: Allocator, ids: *std.AutoArrayHashMapUnmanaged(Configuration.Module.Index, void), m: Configuration.Module.Index) Allocator.Error!u32 {
@@ -822,13 +889,31 @@ const Ctx = struct {
         return if (isFetched(root, package.hash.slice(ctx.c))) root else null;
     }
 
+    /// The generated file identity of a lazy path; null when it is not generated
+    fn generatedRoot(ctx: Ctx, lp: Configuration.LazyPath) Allocator.Error!?ProjectModel.GeneratedPath {
+        return switch (lp) {
+            .generated => |g| .{
+                .file = @backingInt(g.index),
+                .up = g.flags.up,
+                .sub_path = try ctx.arena.dupe(u8, g.sub_path.slice(ctx.c)),
+            },
+            else => null,
+        };
+    }
+
     /// The test runner of test compilation `comp`, which the compiler makes the root module (the
     /// target of `@import("root")`): the default one in the lib directory `lib_dir`, or the one
     /// set by the compile step
-    fn testRunner(ctx: Ctx, comp: *const Configuration.Step.Compile, lib_dir: []const u8) Allocator.Error!ProjectModel.Compile.Root {
+    fn testRunner(ctx: Ctx, comp: *const Configuration.Step.Compile, lib_dir: []const u8) Allocator.Error!TestRunner {
         return switch (comp.test_runner.u) {
-            .default => .{ .test_runner = try std.fs.path.join(ctx.arena, &.{ lib_dir, "compiler", "test_runner.zig" }) },
-            .simple, .server => |lp| if (try ctx.resolve(lp.get(ctx.c))) |p| .{ .test_runner = p } else .unknown,
+            .default => .{ .default = try std.fs.path.join(ctx.arena, &.{ lib_dir, "compiler", "test_runner.zig" }) },
+            .simple, .server => |index| blk: {
+                const lp = index.get(ctx.c);
+                break :blk .{ .custom = .{
+                    .path = try ctx.resolve(lp),
+                    .generated_root = try ctx.generatedRoot(lp),
+                } };
+            },
         };
     }
 
@@ -1064,8 +1149,13 @@ test "load: compile-step lazy paths and linked objects are validated" {
     defer model.deinit(gpa);
     const expected_runner = try std.fs.path.resolveAlloc(gpa, &.{ root, "test_runner.zig" });
     defer gpa.free(expected_runner);
-    try std.testing.expectEqualStrings(expected_runner, model.steps[1].kind.compile.root.test_runner);
-    try std.testing.expectEqualStrings(expected_runner, model.steps[2].kind.compile.root.test_runner);
+    for ([_]u32{ 1, 2 }) |step| {
+        const runner_module = switch (model.steps[step].kind.compile.root) {
+            .custom_test_runner => |module| module,
+            else => return error.TestExpectedEqual,
+        };
+        try std.testing.expectEqualStrings(expected_runner, model.modules[runner_module].root_file.?);
+    }
 
     for ([_]CompileGraphCorruption{ .zig_lib_dir, .test_runner_simple, .test_runner_server, .link_object_step, .link_object_tag }) |corrupt| {
         try writeCompileGraph(tmp.dir, "bad", corrupt);
