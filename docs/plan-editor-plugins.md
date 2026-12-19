@@ -39,7 +39,9 @@ These facts constrain every integration and are the baseline of the research.
   `zig-analyzer/syntaxTree`, `zig-analyzer/moduleGraph`, `zig-analyzer/reloadWorkspace` (and
   `zig-analyzer/waitIdle`, used by tests). `workspace/executeCommand` runs
   `zig-analyzer/fetchDependencyHash`, which fetches a manifest dependency hash and applies it with
-  `workspace/applyEdit`. No code lens or custom notifications to the client.
+  `workspace/applyEdit` (advertised only when the client supports `workspace.applyEdit`), and
+  `zig-analyzer/fetchDependencies`, which runs `zig build --fetch` in a project and restarts it.
+  No code lens or custom notifications to the client.
 - Distribution: tagged releases (`.github/workflows/release.yml`) publish archives for x86_64 and
   aarch64 Linux, macOS, and Windows, named `zig-analyzer-<tag>-<arch>-<os>-<optimize>`, with a
   `SHA256SUMS` signed with the key of `minisign.pub`.

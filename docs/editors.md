@@ -398,10 +398,13 @@ Any LSP client can run the server; no client-side extension is required. The cli
   supports them, answer `workspace/configuration` for section `zig-analyzer` and send
   `workspace/didChangeConfiguration`.
 
-The server implements `zig-analyzer/status`, `zig-analyzer/fileStatus`,
-`zig-analyzer/syntaxTree`, `zig-analyzer/moduleGraph`, `zig-analyzer/reloadWorkspace`, and
-`zig-analyzer/waitIdle` (used by tests). It has no `workspace/executeCommand`, so a client that
-can only trigger custom requests through commands cannot expose the status and debug views.
+The server implements the custom requests `zig-analyzer/status`, `zig-analyzer/fileStatus`,
+`zig-analyzer/packages`, `zig-analyzer/syntaxTree`, `zig-analyzer/moduleGraph`,
+`zig-analyzer/reloadWorkspace`, and `zig-analyzer/waitIdle` (used by tests). It also implements
+`workspace/executeCommand`, but only for `zig-analyzer/fetchDependencyHash` (requiring client
+support for `workspace.applyEdit`) and `zig-analyzer/fetchDependencies`. The custom requests above
+are not in the `executeCommand` command list, so a client that can only trigger requests through
+commands still cannot expose the status and debug views.
 
 ## Troubleshooting
 
