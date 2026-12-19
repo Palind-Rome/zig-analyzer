@@ -14,7 +14,7 @@ arguments. It handles `.zig` and `.zon` files, and needs Zig 0.17.0 or 0.17.1 in
 | Emacs | [Package](https://github.com/jinzhongjia/zig-analyzer.el) (eglot) |
 | Sublime Text | [LSP package](#sublime-text) |
 | Kate | [built-in LSP client](#kate) |
-| Winc | [Plugin](../editors/winc/plugins/zig-analyzer/README.md) |
+| Winc 0.3.798+ | [Plugin](https://github.com/jinzhongjia/zig-analyzer.winc) |
 | JetBrains IDEs | [LSP4IJ](#jetbrains-ides-lsp4ij) |
 | coc.nvim | [`coc-settings.json`](#cocnvim) |
 | Other LSP clients | [generic setup](#other-clients) |
@@ -301,10 +301,11 @@ the Zig mode in **Tools → Highlighting → Sources → Zig**.
 
 ## Winc
 
-The plugin in [`editors/winc`](../editors/winc/plugins/zig-analyzer/README.md) starts the server
-for Zig and ZON files; it needs Winc 0.3.798 or later with the Language Servers module on. Winc
-has no built-in Zig server, so nothing else needs to be turned off. Install it with **Settings >
-Plugins > Add Plugin > Load Development Plugin** and the folder `editors/winc/plugins/zig-analyzer`.
+The [plugin](https://github.com/jinzhongjia/zig-analyzer.winc), developed in
+[`editors/winc`](../editors/winc/plugins/zig-analyzer/README.md), starts the server for Zig and ZON
+files; it needs Winc 0.3.798 or later with the Language Servers module on. Winc has no built-in Zig
+server, so nothing else needs to be turned off. Install it with **Settings > Plugins > Add Plugin >
+Install from Git URL** and `https://github.com/jinzhongjia/zig-analyzer.winc`.
 
 Settings go under `lsp.servers` in Winc's `config.json`, keyed by the program name. `settings` is
 the `workspace/configuration` answer, so it keeps the `zig-analyzer` wrapper:
