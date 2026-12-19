@@ -25,6 +25,9 @@ change_annotations: bool = false,
 /// The client supports `workspace/applyEdit` (`workspace.applyEdit`): the server can apply the
 /// edit that a dependency hash command computes
 apply_edit: bool = false,
+/// The client sends `workspace/willRenameFiles` before it renames files
+/// (`workspace.fileOperations.willRename`)
+will_rename_files: bool = false,
 /// The client supports snippets in completion items (`completionItem.snippetSupport`)
 snippet_support: bool = false,
 /// The client supports insert and replace ranges in completion items
@@ -67,6 +70,7 @@ pub fn read(caps: *ClientCaps, client: types.ClientCapabilities) void {
         if (ws.didChangeWatchedFiles) |d| caps.register_watch = d.dynamicRegistration orelse false;
         if (ws.workspaceEdit) |we| caps.change_annotations = (we.documentChanges orelse false) and we.changeAnnotationSupport != null;
         caps.apply_edit = ws.applyEdit orelse false;
+        if (ws.fileOperations) |f| caps.will_rename_files = f.willRename orelse false;
         if (ws.symbol) |s| if (s.symbolKind) |k| {
             caps.workspace_symbol_kinds = k.valueSet != null;
         };

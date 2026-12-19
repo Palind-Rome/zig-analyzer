@@ -8,7 +8,7 @@ zig-analyzer is a language server (LSP) for Zig 0.17. Current stage: feature-com
 - `docs/perf.md`: performance targets and current status (latest data only), benchmark tooling, and current acceptance results.
 - `docs/features/completion.md` and `docs/features/auto-import.md`: completion, including builtin completion, item kinds, ordering, member paths, snippets, and expected types.
 - `docs/features/navigation.md`: goto, hover, signature help, and type / value display.
-- `docs/features/references-rename.md`: find references, rename, document highlight, and workspace symbol.
+- `docs/features/references-rename.md`: find references, rename (also of files), document highlight, and workspace symbol.
 - `docs/features/code-actions.md`: code actions, organize imports, removing unused parameters, unused captures, and naming checks.
 - `docs/features/inlay-hints.md`, `docs/features/semantic-tokens.md`, `docs/features/document-structure.md` (folding, selection ranges, document symbols), and `docs/features/formatting.md`.
 
@@ -414,7 +414,7 @@ A batch of changes reads its disk contents before taking the write lock, so a la
 
 ### Client capabilities
 
-Results follow the capabilities: `rename.prepareSupport`, `codeActionLiteralSupport`, `hierarchicalDocumentSymbolSupport` (otherwise flat with `containerName`), `valueSet` (otherwise the closest initial kind), markdown support, and `labelOffsetSupport`.
+Results follow the capabilities: `rename.prepareSupport`, `codeActionLiteralSupport`, `hierarchicalDocumentSymbolSupport` (otherwise flat with `containerName`), `valueSet` (otherwise the closest initial kind), markdown support, `labelOffsetSupport`, and `fileOperations.willRename`.
 
 ### Observability
 

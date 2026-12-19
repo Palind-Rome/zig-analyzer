@@ -812,6 +812,7 @@ const request_handlers = .{
     .{ "textDocument/documentHighlight", Mode.semantic, requests.references.documentHighlight },
     .{ "textDocument/prepareRename", Mode.semantic, requests.rename.prepareRename },
     .{ "textDocument/rename", Mode.semantic, requests.rename.rename },
+    .{ "workspace/willRenameFiles", Mode.semantic, requests.rename.willRenameFiles },
     .{ "workspace/symbol", Mode.semantic, requests.references.workspaceSymbol },
     .{ "textDocument/codeAction", Mode.semantic, requests.code_actions.codeAction },
     .{ "codeAction/resolve", Mode.semantic, requests.code_actions.codeActionResolve },
@@ -1480,7 +1481,12 @@ fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams)
             .renameProvider = if (server.caps.prepare_rename) .{ .RenameOptions = .{ .prepareProvider = true } } else .{ .boolean = true },
             .workspaceSymbolProvider = .{ .boolean = true },
             .executeCommandProvider = .{ .commands = if (server.caps.apply_edit) &.{ fetch_hash_command, fetch_dependencies_command } else &.{fetch_dependencies_command} },
-            .workspace = .{ .workspaceFolders = .{ .supported = true, .changeNotifications = .{ .boolean = true } } },
+            .workspace = .{
+                .workspaceFolders = .{ .supported = true, .changeNotifications = .{ .boolean = true } },
+                .fileOperations = if (server.caps.will_rename_files) .{ .willRename = .{ .filters = &.{
+                    .{ .scheme = "file", .pattern = .{ .glob = "**/*.{zig,zon}", .matches = .file } },
+                } } } else null,
+            },
             // Every action is a `CodeAction` literal: most carry an edit, and the dependency hash
             // action carries a command
             .codeActionProvider = if (server.caps.code_action_literals) .{ .CodeActionOptions = .{
@@ -2148,6 +2154,7 @@ test {
     _ = @import("compiler_e2e_test.zig");
     _ = @import("names_e2e_test.zig");
     _ = @import("refs_e2e_test.zig");
+    _ = @import("file_rename_e2e_test.zig");
     _ = @import("naming_e2e_test.zig");
     _ = @import("hints_e2e_test.zig");
     _ = @import("remove_param_e2e_test.zig");

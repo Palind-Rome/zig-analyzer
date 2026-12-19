@@ -1,5 +1,5 @@
-//! Rename requests: `textDocument/prepareRename` and `textDocument/rename`, and the checked
-//! rename edits that code actions reuse.
+//! Rename requests: `textDocument/prepareRename`, `textDocument/rename`, and
+//! `workspace/willRenameFiles`, and the checked rename edits that code actions reuse.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -88,6 +88,41 @@ pub fn rename(server: *Server, r: *Resolver, arena: Allocator, params: types.Ren
         .failed => |reason| return .{ .failed = reason },
     };
     return .{ .ok = try renameEdit(server, r, arena, checked.refs, checked.text, null) };
+}
+
+/// The edits that keep `@import` and `@embedFile` strings and the paths in build scripts valid
+/// when the client renames or moves source files (see `ide.file_rename`); null when there are
+/// none. The client applies them before it moves the files. Only files that a rename may edit are
+/// changed (see `editable`).
+pub fn willRenameFiles(server: *Server, r: *Resolver, arena: Allocator, params: types.RenameFilesParams) HandlerError!Outcome(types.ResultType("workspace/willRenameFiles")) {
+    var moves: ide.file_rename.Moves = .empty;
+    for (params.files) |f| {
+        const old = try filePath(arena, f.oldUri) orelse continue;
+        const new = try filePath(arena, f.newUri) orelse continue;
+        if (!ide.file_rename.isSource(old) or std.mem.eql(u8, old, new)) continue;
+        const file = try server.vfs.intern(old);
+        try moves.put(arena, file, try ide.file_rename.newPath(arena, server.vfs.path(file), old, new));
+    }
+    if (moves.count() == 0) return .{ .ok = null };
+    if (try server.scopeIncomplete()) |reason| return .{ .failed = try std.fmt.allocPrint(arena, "cannot update the paths to the renamed files: {s}", .{reason}) };
+    var scope: std.AutoArrayHashMapUnmanaged(Vfs.FileId, void) = .empty;
+    for (try server.searchScope(r)) |f| try scope.put(arena, f, {});
+    for (moves.keys()) |f| try scope.put(arena, f, {});
+    const rules = try server.originRules(arena);
+    var files: std.ArrayList(Vfs.FileId) = .empty;
+    for (scope.keys()) |f| if (editable(server, rules, f)) try files.append(arena, f);
+    const edits = try ide.file_rename.edits(r, files.items, &moves);
+    if (edits.len == 0) return .{ .ok = null };
+    return .{ .ok = try workspaceEdit(server, r, arena, edits, null) };
+}
+
+/// The normalized path of a `file` URI; null for other URIs
+fn filePath(arena: Allocator, file_uri: []const u8) Allocator.Error!?[]const u8 {
+    const path = za.base.uri.toPath(arena, file_uri) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedScheme, error.InvalidUri => return null,
+    };
+    return Vfs.normalize(.native, arena, path);
 }
 
 const CheckedRename = struct {
