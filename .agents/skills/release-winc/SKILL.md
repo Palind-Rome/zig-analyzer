@@ -100,9 +100,14 @@ run the checks of the registry's CI:
 python3 -m venv .venv && .venv/bin/python -m pip install -r registry/requirements.txt
 .venv/bin/python -m registry check
 git worktree add --detach ../base origin/main
-(cd ../base && GH_TOKEN=$(gh auth token) "$dir/winc-registry/.venv/bin/python" -m registry review \
+(cd ../base && GH_TOKEN="$WINC_REGISTRY_READONLY_TOKEN" \
+  "$dir/winc-registry/.venv/bin/python" -m registry review \
   --incremental --candidate "$dir/winc-registry/plugins")
 ```
+
+Set `WINC_REGISTRY_READONLY_TOKEN` to a fine-grained GitHub token limited to read-only access to
+public repositories. Do not use `gh auth token` here: the CLI token commonly has write permissions,
+while the registry tooling is freshly cloned third-party code.
 
 `review` downloads the pinned commit, checks its manifest and files, and compares the registration
 with the unchanged one in `../base`; its table must list only this plugin, with the old and the new
