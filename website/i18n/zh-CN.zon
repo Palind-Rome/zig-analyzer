@@ -74,13 +74,14 @@
     ,
     .@"home.install.from_source" = "需要 Zig <strong>0.17.0</strong> 或 <strong>0.17.1</strong>：",
 
-    .@"home.editors.lead" = "插件可以替你安装服务器并校验签名。",
+    .@"home.editors.lead" = "大多数插件可以替你安装服务器并校验签名。",
     .@"home.editors.setup" = "设置插件并配置服务器 →",
     .@"home.editors.vscode" = "扩展已发布到 Marketplace 和 Open VSX。",
     .@"home.editors.zed" = "扩展，需与 Zig 扩展一起使用。",
     .@"home.editors.nvim" = "插件 <code>zig-analyzer.nvim</code>，或只用内置客户端。",
     .@"home.editors.vim" = "插件 <code>zig-analyzer.vim</code>，适用于 yegappan/lsp 或 vim-lsp。",
     .@"home.editors.emacs" = "软件包 <code>zig-analyzer.el</code>，用于内置的 Eglot。",
+    .@"home.editors.winc" = "插件 <code>zig-analyzer.winc</code>，用于内置的 LSP 客户端。",
     .@"home.editors.other.title" = "其他编辑器",
     .@"home.editors.other.text" = "Helix、Sublime Text、Kate、JetBrains IDE、coc.nvim，以及任何 LSP 客户端。",
 
@@ -103,7 +104,7 @@
 
     .@"config.other.tab" = "其他编辑器",
 
-    .@"config.plugins.p1" = "每个插件都会为 <code>.zig</code> 和 <code>.zon</code> 文件启动服务器，并需要 <code>PATH</code> 中（或 <code>zig.path</code> 设置中）有 Zig 0.17.0 或 0.17.1。VS Code、Neovim、Vim 和 Emacs 插件只在你运行安装命令时才安装服务器版本；Zed 会自行下载。安装前都会先校验该版本的 minisign 签名和 SHA-256。",
+    .@"config.plugins.p1" = "每个插件都会为 <code>.zig</code> 和 <code>.zon</code> 文件启动服务器，并需要 <code>PATH</code> 中（或 <code>zig.path</code> 设置中）有 Zig 0.17.0 或 0.17.1。VS Code、Neovim、Vim 和 Emacs 插件只在你运行安装命令时才安装服务器版本；Zed 会自行下载。这些插件安装前都会先校验该版本的 minisign 签名和 SHA-256。Winc 插件只通过 Homebrew 安装服务器。",
 
     .@"config.h.install" = "安装",
     .@"config.h.server" = "服务器",
@@ -155,6 +156,13 @@
     .@"config.emacs.p3" = "<code>zig-analyzer-settings</code> 是一个 plist：数组写成向量，false 写成 <code>:json-false</code>。请在 <code>zig-analyzer-mode</code> 之前设置，或在修改后运行 <code>M-x zig-analyzer-restart</code>。",
     .@"config.emacs.p4" =
     \\<code>M-x zig-analyzer-status</code>、<code>zig-analyzer-file-status</code>、<code>zig-analyzer-syntax-tree</code>、<code>zig-analyzer-module-graph</code>、<code>zig-analyzer-reload-workspace</code>、<code>zig-analyzer-restart</code> 和 <code>zig-analyzer-show-log</code>。<a href="https://github.com/jinzhongjia/zig-analyzer.el">软件包仓库 →</a>
+    ,
+
+    .@"config.winc.p1" = "需要 Winc 0.3.798+，并开启 Language Servers 模块。选择 <strong>Settings &gt; Plugins &gt; Add Plugin &gt; Install from Git URL</strong>，然后输入：",
+    .@"config.winc.p2" = "插件运行 <code>zig-analyzer</code>，从 <code>PATH</code> 中查找。找不到时，插件页面在 macOS 和 Linux 上提供 <strong>Install</strong>，它会运行 <code>brew install jinzhongjia/tap/zig-analyzer</code>。在 Windows 上或没有 Homebrew 时，请先用其他方式安装服务器。",
+    .@"config.winc.p3" = "服务器选项写在 <code>lsp.servers</code> 下，以程序名为键，位于 Winc 的 <code>config.json</code> 中；内层的 <code>zig-analyzer</code> 键需要保留。修改会发送给正在运行的服务器。",
+    .@"config.winc.p4" =
+    \\请打开 <code>build.zig</code> 所在的文件夹：从仓库根目录打开时，不会加载子文件夹中的项目。<a href="https://github.com/jinzhongjia/zig-analyzer.winc">插件仓库 →</a>
     ,
 
     .@"config.other.p1" = "任何 LSP 客户端不装插件也能使用。通过 stdio 启动不带参数的 <code>zig-analyzer</code>，关联 <code>.zig</code> 和 <code>.zon</code> 文件，以最近的含有 <code>build.zig</code> 或 <code>.git</code> 的目录为根目录，并关闭 ZLS，确保只运行一个服务器。设置写在 <code>initializationOptions</code> 中，或 <code>workspace/configuration</code> 的 <code>zig-analyzer</code> 节中。以 Helix 为例：",

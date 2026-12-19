@@ -96,6 +96,7 @@
           <button role="tab" aria-selected="false" aria-controls="tab-nvim" id="t-nvim" tabindex="-1">Neovim</button>
           <button role="tab" aria-selected="false" aria-controls="tab-vim" id="t-vim" tabindex="-1">Vim</button>
           <button role="tab" aria-selected="false" aria-controls="tab-emacs" id="t-emacs" tabindex="-1">Emacs</button>
+          <button role="tab" aria-selected="false" aria-controls="tab-winc" id="t-winc" tabindex="-1">Winc</button>
           <button role="tab" aria-selected="false" aria-controls="tab-other" id="t-other" tabindex="-1">{{config.other.tab}}</button>
         </div>
 
@@ -210,6 +211,31 @@ call plug#end()</code></pre><button class="copy" type="button" aria-label="{{ui.
           <p>{{config.emacs.p4}}</p>
         </div>
 
+        <div class="panel" role="tabpanel" id="tab-winc" aria-labelledby="t-winc" hidden>
+          <h3>{{config.h.install}}</h3>
+          <p>{{config.winc.p1}}</p>
+          <div class="block" data-copy><pre><code>https://github.com/jinzhongjia/zig-analyzer.winc</code></pre><button class="copy" type="button" aria-label="{{ui.copy_code|attr}}">{{ui.copy}}</button></div>
+          <h3>{{config.h.server}}</h3>
+          <p>{{config.winc.p2}}</p>
+          <h3>{{config.h.settings}}</h3>
+          <p>{{config.winc.p3}}</p>
+          <div class="block" data-copy><pre><code data-lang="json">{
+  "lsp": {
+    "servers": {
+      "zig-analyzer": {
+        "settings": {
+          "zig-analyzer": {
+            "build": { "args": ["-Dtarget=aarch64-linux"] },
+            "inlay_hints": { "parameters": false }
+          }
+        }
+      }
+    }
+  }
+}</code></pre><button class="copy" type="button" aria-label="{{ui.copy_code|attr}}">{{ui.copy}}</button></div>
+          <p>{{config.winc.p4}}</p>
+        </div>
+
         <div class="panel" role="tabpanel" id="tab-other" aria-labelledby="t-other" hidden>
           <p>{{config.other.p1}}</p>
           <div class="block" data-copy><pre><code data-lang="toml"># ~/.config/helix/languages.toml
@@ -244,6 +270,7 @@ language-servers = ["zig-analyzer"]</code></pre><button class="copy" type="butto
               <tr><td>Neovim</td><td><code>settings = { build = { args = { '-Dfoo' } } }</code></td></tr>
               <tr><td>Vim</td><td><code>let g:zig_analyzer_settings = {'build': {'args': ['-Dfoo']}}</code></td></tr>
               <tr><td>Emacs</td><td><code>(setq zig-analyzer-settings '(:build (:args ["-Dfoo"])))</code></td></tr>
+              <tr><td>Winc</td><td><code>"lsp": { "servers": { "zig-analyzer": { "settings": { "zig-analyzer": { "build": { "args": ["-Dfoo"] } } } } } }</code></td></tr>
               <tr><td>Helix</td><td>{{config.settings.helix}}</td></tr>
             </tbody>
           </table>

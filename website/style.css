@@ -344,6 +344,7 @@ h1 {
 .card:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
 
 .link-card { display: block; text-decoration: none; padding-bottom: 44px; }
+.editors > :last-child { grid-column: 1 / -1; }
 .link-card:hover { color: inherit; transform: translateY(-2px); box-shadow: var(--shadow); }
 .arrow {
   position: absolute; right: 20px; bottom: 16px;
