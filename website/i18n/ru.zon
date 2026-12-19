@@ -74,13 +74,14 @@
     ,
     .@"home.install.from_source" = "Нужен Zig <strong>0.17.0</strong> или <strong>0.17.1</strong>:",
 
-    .@"home.editors.lead" = "Плагины могут установить сервер за вас и проверить его подпись.",
+    .@"home.editors.lead" = "Большинство плагинов могут установить сервер за вас и проверить его подпись.",
     .@"home.editors.setup" = "Настроить плагин и сервер →",
     .@"home.editors.vscode" = "Расширение в Marketplace и Open VSX.",
     .@"home.editors.zed" = "Расширение, используется вместе с расширением Zig.",
     .@"home.editors.nvim" = "Плагин <code>zig-analyzer.nvim</code> или только встроенный клиент.",
     .@"home.editors.vim" = "Плагин <code>zig-analyzer.vim</code> для yegappan/lsp или vim-lsp.",
     .@"home.editors.emacs" = "Пакет <code>zig-analyzer.el</code> для встроенного Eglot.",
+    .@"home.editors.winc" = "Плагин <code>zig-analyzer.winc</code> для встроенного клиента LSP.",
     .@"home.editors.other.title" = "Другие редакторы",
     .@"home.editors.other.text" = "Helix, Sublime Text, Kate, IDE от JetBrains, coc.nvim и любой LSP-клиент.",
 
@@ -103,7 +104,7 @@
 
     .@"config.other.tab" = "Другие редакторы",
 
-    .@"config.plugins.p1" = "Каждый плагин запускает сервер для файлов <code>.zig</code> и <code>.zon</code> и требует Zig 0.17.0 или 0.17.1 в <code>PATH</code> (или в настройке <code>zig.path</code>). Плагины для VS Code, Neovim, Vim и Emacs устанавливают версию сервера только по вашей команде установки; Zed скачивает её сам. Каждый сначала проверяет подпись minisign и SHA-256 версии.",
+    .@"config.plugins.p1" = "Каждый плагин запускает сервер для файлов <code>.zig</code> и <code>.zon</code> и требует Zig 0.17.0 или 0.17.1 в <code>PATH</code> (или в настройке <code>zig.path</code>). Плагины для VS Code, Neovim, Vim и Emacs устанавливают версию сервера только по вашей команде установки; Zed скачивает её сам. Каждый из них сначала проверяет подпись minisign и SHA-256 версии. Плагин для Winc устанавливает сервер только через Homebrew.",
 
     .@"config.h.install" = "Установка",
     .@"config.h.server" = "Сервер",
@@ -155,6 +156,13 @@
     .@"config.emacs.p3" = "<code>zig-analyzer-settings</code> — это plist: массивы записываются векторами, а false — как <code>:json-false</code>. Задайте его до <code>zig-analyzer-mode</code> или выполните <code>M-x zig-analyzer-restart</code> после изменения.",
     .@"config.emacs.p4" =
     \\<code>M-x zig-analyzer-status</code>, <code>zig-analyzer-file-status</code>, <code>zig-analyzer-syntax-tree</code>, <code>zig-analyzer-module-graph</code>, <code>zig-analyzer-reload-workspace</code>, <code>zig-analyzer-restart</code> и <code>zig-analyzer-show-log</code>. <a href="https://github.com/jinzhongjia/zig-analyzer.el">Репозиторий пакета →</a>
+    ,
+
+    .@"config.winc.p1" = "Winc 0.3.798+ с включённым модулем Language Servers. Выберите <strong>Settings &gt; Plugins &gt; Add Plugin &gt; Install from Git URL</strong> и введите:",
+    .@"config.winc.p2" = "Плагин запускает <code>zig-analyzer</code> из <code>PATH</code>. Если сервер не найден, на странице плагина в macOS и Linux есть кнопка <strong>Install</strong>, которая выполняет <code>brew install jinzhongjia/tap/zig-analyzer</code>. В Windows или без Homebrew сначала установите сервер другим способом.",
+    .@"config.winc.p3" = "Параметры сервера задаются в <code>lsp.servers</code> в файле Winc <code>config.json</code>, ключ — имя программы; внутренний ключ <code>zig-analyzer</code> нужно сохранить. Изменения отправляются работающему серверу.",
+    .@"config.winc.p4" =
+    \\Откройте папку, в которой лежит <code>build.zig</code>: проект во вложенной папке не загружается из корня репозитория. <a href="https://github.com/jinzhongjia/zig-analyzer.winc">Репозиторий плагина →</a>
     ,
 
     .@"config.other.p1" = "Любой LSP-клиент работает без плагина. Запустите <code>zig-analyzer</code> через stdio без аргументов, свяжите его с файлами <code>.zig</code> и <code>.zon</code>, используйте как корень ближайший каталог с <code>build.zig</code> или <code>.git</code> и отключите ZLS, чтобы работал только один сервер. Настройки задаются в <code>initializationOptions</code> или в разделе <code>zig-analyzer</code> запроса <code>workspace/configuration</code>. Например, Helix:",

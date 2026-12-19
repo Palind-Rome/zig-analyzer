@@ -74,13 +74,14 @@
     ,
     .@"home.install.from_source" = "Requer Zig <strong>0.17.0</strong> ou <strong>0.17.1</strong>:",
 
-    .@"home.editors.lead" = "Os plugins podem instalar o servidor para você e verificar sua assinatura.",
+    .@"home.editors.lead" = "A maioria dos plugins pode instalar o servidor para você e verificar sua assinatura.",
     .@"home.editors.setup" = "Configurar um plugin e o servidor →",
     .@"home.editors.vscode" = "Extensão no Marketplace e no Open VSX.",
     .@"home.editors.zed" = "Extensão, usada junto com a extensão do Zig.",
     .@"home.editors.nvim" = "Plugin <code>zig-analyzer.nvim</code>, ou apenas o cliente embutido.",
     .@"home.editors.vim" = "Plugin <code>zig-analyzer.vim</code>, para yegappan/lsp ou vim-lsp.",
     .@"home.editors.emacs" = "Pacote <code>zig-analyzer.el</code>, para o Eglot embutido.",
+    .@"home.editors.winc" = "Plugin <code>zig-analyzer.winc</code>, para o cliente LSP embutido.",
     .@"home.editors.other.title" = "Outros editores",
     .@"home.editors.other.text" = "Helix, Sublime Text, Kate, IDEs da JetBrains, coc.nvim e qualquer cliente LSP.",
 
@@ -103,7 +104,7 @@
 
     .@"config.other.tab" = "Outros editores",
 
-    .@"config.plugins.p1" = "Todo plugin inicia o servidor para arquivos <code>.zig</code> e <code>.zon</code> e precisa do Zig 0.17.0 ou 0.17.1 no <code>PATH</code> (ou na configuração <code>zig.path</code>). Os plugins de VS Code, Neovim, Vim e Emacs instalam uma versão do servidor só quando você executa o comando de instalação; o Zed baixa uma por conta própria. Todos verificam antes a assinatura minisign e o SHA-256 da versão.",
+    .@"config.plugins.p1" = "Todo plugin inicia o servidor para arquivos <code>.zig</code> e <code>.zon</code> e precisa do Zig 0.17.0 ou 0.17.1 no <code>PATH</code> (ou na configuração <code>zig.path</code>). Os plugins de VS Code, Neovim, Vim e Emacs instalam uma versão do servidor só quando você executa o comando de instalação; o Zed baixa uma por conta própria. Todos esses verificam antes a assinatura minisign e o SHA-256 da versão. O plugin do Winc instala o servidor apenas pelo Homebrew.",
 
     .@"config.h.install" = "Instalação",
     .@"config.h.server" = "Servidor",
@@ -155,6 +156,13 @@
     .@"config.emacs.p3" = "<code>zig-analyzer-settings</code> é uma plist: arrays são vetores e false é <code>:json-false</code>. Defina-a antes de <code>zig-analyzer-mode</code>, ou execute <code>M-x zig-analyzer-restart</code> depois de uma mudança.",
     .@"config.emacs.p4" =
     \\<code>M-x zig-analyzer-status</code>, <code>zig-analyzer-file-status</code>, <code>zig-analyzer-syntax-tree</code>, <code>zig-analyzer-module-graph</code>, <code>zig-analyzer-reload-workspace</code>, <code>zig-analyzer-restart</code> e <code>zig-analyzer-show-log</code>. <a href="https://github.com/jinzhongjia/zig-analyzer.el">Repositório do pacote →</a>
+    ,
+
+    .@"config.winc.p1" = "Winc 0.3.798+ com o módulo Language Servers ativado. Escolha <strong>Settings &gt; Plugins &gt; Add Plugin &gt; Install from Git URL</strong> e digite:",
+    .@"config.winc.p2" = "O plugin executa o <code>zig-analyzer</code> do <code>PATH</code>. Se ele não for encontrado, a página do plugin oferece <strong>Install</strong> no macOS e no Linux, que executa <code>brew install jinzhongjia/tap/zig-analyzer</code>. No Windows, ou sem o Homebrew, instale antes o servidor de outra forma.",
+    .@"config.winc.p3" = "As opções do servidor ficam em <code>lsp.servers</code>, no <code>config.json</code> do Winc, com o nome do programa como chave; mantenha a chave interna <code>zig-analyzer</code>. As mudanças são enviadas ao servidor em execução.",
+    .@"config.winc.p4" =
+    \\Abra a pasta que contém <code>build.zig</code>: um projeto em uma subpasta não é carregado a partir da raiz do repositório. <a href="https://github.com/jinzhongjia/zig-analyzer.winc">Repositório do plugin →</a>
     ,
 
     .@"config.other.p1" = "Qualquer cliente LSP funciona sem plugin. Inicie o <code>zig-analyzer</code> via stdio sem argumentos, associe-o aos arquivos <code>.zig</code> e <code>.zon</code>, use como raiz o diretório mais próximo com <code>build.zig</code> ou <code>.git</code> e desative o ZLS para que só um servidor rode. As configurações vão em <code>initializationOptions</code>, ou na seção <code>zig-analyzer</code> de <code>workspace/configuration</code>. Por exemplo, Helix:",
