@@ -158,7 +158,7 @@
     \\<code>M-x zig-analyzer-status</code>、<code>zig-analyzer-file-status</code>、<code>zig-analyzer-syntax-tree</code>、<code>zig-analyzer-module-graph</code>、<code>zig-analyzer-reload-workspace</code>、<code>zig-analyzer-restart</code> 和 <code>zig-analyzer-show-log</code>。<a href="https://github.com/jinzhongjia/zig-analyzer.el">软件包仓库 →</a>
     ,
 
-    .@"config.winc.p1" = "需要 Winc 0.3.798+，并开启 Language Servers 模块。选择 <strong>Settings &gt; Plugins &gt; Add Plugin &gt; Install from Git URL</strong>，然后输入：",
+    .@"config.winc.p1" = "需要 Winc 0.3.798+，并开启 Language Servers 模块。选择 <strong>Settings &gt; Plugins &gt; Browse</strong>，搜索 <code>zig-analyzer</code> 并安装。也可以选择 <strong>Settings &gt; Plugins &gt; Add Plugin &gt; Install from Git URL</strong>，然后输入：",
     .@"config.winc.p2" = "插件运行 <code>zig-analyzer</code>，从 <code>PATH</code> 中查找。找不到时，插件页面在 macOS 和 Linux 上提供 <strong>Install</strong>，它会运行 <code>brew install jinzhongjia/tap/zig-analyzer</code>。在 Windows 上或没有 Homebrew 时，请先用其他方式安装服务器。",
     .@"config.winc.p3" = "服务器选项写在 <code>lsp.servers</code> 下，以程序名为键，位于 Winc 的 <code>config.json</code> 中；内层的 <code>zig-analyzer</code> 键需要保留。修改会发送给正在运行的服务器。",
     .@"config.winc.p4" =
