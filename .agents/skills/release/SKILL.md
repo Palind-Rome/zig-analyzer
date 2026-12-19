@@ -37,7 +37,7 @@ the tap with write access, and `AUR_SSH_PRIVATE_KEY` the SSH key of the AUR acco
 `zig-analyzer-bin` and `zig-analyzer`. Only repository admins can create, move, or delete
 `v*` tags (ruleset "Release tags"), and published releases are immutable. The editor extensions in
 `editors/` are versioned and published separately; a release does not touch them (the VS Code
-extension: the release-vscode skill).
+extension: the release-vscode skill; the Winc plugin: the release-winc skill).
 
 Ask the user before each step that is visible to others: pushing to `main`, pushing the tag, and
 deleting a tag or release.
