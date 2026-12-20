@@ -370,7 +370,7 @@ fn homeEndsAt(rest: []const u8, style: Style) bool {
     // at the end of the path it is sentence punctuation
     if (c == '.') return rest.len == 1 or !isNameByte(rest[1]);
     return std.ascii.isWhitespace(c) or switch (c) {
-        '"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ':', ';', '!', '?' => true,
+        '"', '\'', '`', ')', ']', '}', '<', '>', ',', ':', ';', '!', '?' => true,
         else => false,
     };
 }
@@ -397,8 +397,10 @@ test hideHome {
     // Punctuation can be part of the sibling directory's name; closing delimiters end the path
     try testing.expectEqualStrings("/home/al+old/x and /home/al+x", try hideHome(a, "/home/al+old/x and /home/al+x", "/home/al", .sensitive, .posix));
     try testing.expectEqualStrings("/home/al.old/x", try hideHome(a, "/home/al.old/x", "/home/al", .sensitive, .posix));
-    try testing.expectEqualStrings("\"~\", '~', (~), ~:", try hideHome(a, "\"/home/al\", '/home/al', (/home/al), /home/al:", "/home/al", .sensitive, .posix));
+    try testing.expectEqualStrings("\"~\", '~', (~), [~], {~}, ~:", try hideHome(a, "\"/home/al\", '/home/al', (/home/al), [/home/al], {/home/al}, /home/al:", "/home/al", .sensitive, .posix));
     try testing.expectEqualStrings("/home/al\\x", try hideHome(a, "/home/al\\x", "/home/al", .sensitive, .posix));
+    // Opening delimiters continue a sibling directory's name
+    try testing.expectEqualStrings("/home/al(backup)/x, /home/al[1]/x, /home/al{2}/x", try hideHome(a, "/home/al(backup)/x, /home/al[1]/x, /home/al{2}/x", "/home/al", .sensitive, .posix));
 }
 
 test writeTime {
