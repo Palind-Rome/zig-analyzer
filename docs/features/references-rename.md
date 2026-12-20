@@ -45,6 +45,7 @@ When the client sends `workspace/willRenameFiles` (`workspace.fileOperations.wil
 
 Limits:
 
+- Renaming a symbolic link to a file does not update the paths that name the link. The file it points to stays in place, and so do the paths to it.
 - A file moved out of a directory listed in `.paths` to one that is not listed is no longer in the package: no element is added for it.
 - A file moved outside the root directory of its module gets correct paths, but the compiler still rejects an `@import` or `@embedFile` that leaves that directory.
 - Renaming files other than `.zig` and `.zon` does not update the `@embedFile` strings that name them.

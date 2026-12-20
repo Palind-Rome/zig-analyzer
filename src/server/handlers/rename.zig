@@ -103,6 +103,8 @@ pub fn willRenameFiles(server: *Server, r: *Resolver, arena: Allocator, params: 
         const old = try filePath(arena, f.oldUri) orelse continue;
         const new = try filePath(arena, f.newUri) orelse continue;
         if (!ide.file_rename.isSource(old) or std.mem.eql(u8, old, new)) continue;
+        // The file a link points to stays in place, while the link's path may be an alias of it
+        if (isLink(server, old)) continue;
         const real = try realFile(server, arena, old);
         const file = try server.vfs.lookup(old) orelse real orelse try server.vfs.intern(old);
         try moves.put(arena, file, try ide.file_rename.newPath(arena, server.vfs.path(file), old, new));
@@ -126,8 +128,7 @@ pub fn willRenameFiles(server: *Server, r: *Resolver, arena: Allocator, params: 
 }
 
 /// The known file at `path` with the symbolic links in its directory resolved: the workspace walk
-/// knows files by such paths. The last component is not resolved: renaming a link leaves the file
-/// it points to in place.
+/// knows files by such paths
 fn realFile(server: *Server, arena: Allocator, path: []const u8) Allocator.Error!?Vfs.FileId {
     const dir = try Vfs.realPath(server.io, arena, std.fs.path.dirname(path) orelse return null) orelse return null;
     return server.vfs.lookup(try std.fs.path.join(arena, &.{ dir, std.fs.path.basename(path) }));
@@ -140,6 +141,12 @@ fn filePath(arena: Allocator, file_uri: []const u8) Allocator.Error!?[]const u8 
         error.UnsupportedScheme, error.InvalidUri => return null,
     };
     return Vfs.normalize(.native, arena, path);
+}
+
+/// Whether `path` itself is a symbolic link, not only a directory in it
+fn isLink(server: *Server, path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(server.io, path, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .sym_link;
 }
 
 const CheckedRename = struct {

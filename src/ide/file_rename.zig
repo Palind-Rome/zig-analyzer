@@ -232,7 +232,7 @@ const Scan = struct {
     /// The edit of a path relative to the build root, when the file or directory it names or the
     /// build root moves. A script that may run with several build roots is edited only when the
     /// same text is right for all of them: those under which the path names something, and those
-    /// under which a moved file takes the place the path names.
+    /// under which it names something only after the moves.
     fn buildPath(s: *Scan, arg: SyntaxNode) resolve.Error!?rename.Edit {
         const lit = try literal(s.r.arena, arg) orelse return null;
         var found: ?rename.Edit = null;
@@ -253,11 +253,13 @@ const Scan = struct {
         return if (unchanged) null else found;
     }
 
-    /// Whether a file is moved to the place that `path`, relative to directory `dir`, names
+    /// Whether `path`, relative to directory `dir`, names something after the moves
     fn filled(s: *Scan, dir: []const u8, path: []const u8) resolve.Error!bool {
         const place = try Vfs.resolve(.native, s.r.arena, dir, path) orelse return false;
-        for (s.moves.values()) |new| if (s.r.ctx.db.env.vfs.samePath(new, place)) return true;
-        return false;
+        const vfs = s.r.ctx.db.env.vfs;
+        for (s.moves.values()) |new| if (vfs.samePath(new, place)) return true;
+        if (try vfs.lookup(place)) |id| if (s.moves.contains(id)) return false;
+        return s.exists(place);
     }
 
     /// The file a path names: its path before and after the moves

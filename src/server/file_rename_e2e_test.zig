@@ -387,6 +387,50 @@ test "willRenameFiles: a file named through a symbolic link to its directory" {
     try stop(&h);
 }
 
+test "willRenameFiles: renaming a symbolic link to a file leaves the paths to the file alone" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const files = [_]fixture.File{
+        .{ .path = "main.zig", .text = "const a = @import(\"real.zig\");\n" },
+        .{ .path = "real.zig", .text = "" },
+        .{ .path = ".hidden/other.zig", .text = "" },
+    };
+    var project = try fixture.Project.create(&files);
+    defer project.deinit();
+    try project.tmp.dir.symLink(testing.io, "../real.zig", ".hidden/link.zig", .{});
+    var h: Harness = undefined;
+    try h.start();
+    defer h.finish();
+    try start(&h, &project);
+    // Opening the link makes its path an alias of the file
+    const a = h.arena.allocator();
+    try h.notify("textDocument/didOpen", .{ .textDocument = .{ .uri = try za.base.uri.fromPath(a, try project.path(a, ".hidden/link.zig")), .languageId = "zig", .version = 1, .text = "" } });
+    try testing.expectEqualStrings("", try moved(&h, &project, &files, &.{.{ ".hidden/link.zig", ".hidden/renamed.zig" }}));
+    // Renamed together with the file: the paths follow the file
+    try testing.expectEqualStrings("main.zig:0:18 \"real.zig\" -> \"new.zig\"", try moved(&h, &project, &files, &.{ .{ "real.zig", "new.zig" }, .{ ".hidden/link.zig", ".hidden/renamed.zig" } }));
+    try stop(&h);
+}
+
+test "willRenameFiles: a shared build script and a file in the new build root" {
+    const files = [_]fixture.File{
+        .{ .path = "build.zig", .text = "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    @import(\"shared.zig\").add(b);\n}\n" },
+        .{ .path = "old/build.zig", .text = "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    @import(\"../shared.zig\").add(b);\n}\n" },
+        .{ .path = "shared.zig", .text = "const std = @import(\"std\");\npub fn add(b: *std.Build) void {\n    _ = b.path(\"a.zig\");\n}\n" },
+        .{ .path = "a.zig", .text = "" },
+        .{ .path = "new/a.zig", .text = "" },
+    };
+    var project = try fixture.Project.create(&files);
+    defer project.deinit();
+    var h: Harness = undefined;
+    try h.start();
+    defer h.finish();
+    try start(&h, &project);
+    // The path names `new/a.zig` under the new build root: `b.zig` would be wrong there
+    try testing.expectEqualStrings("", try moved(&h, &project, &files, &.{ .{ "a.zig", "b.zig" }, .{ "old/build.zig", "new/build.zig" } }));
+    // Without a file there, only the other build root counts
+    try testing.expectEqualStrings("shared.zig:2:15 \"a.zig\" -> \"b.zig\"", try moved(&h, &project, &files, &.{ .{ "a.zig", "b.zig" }, .{ "new/a.zig", "new/c.zig" }, .{ "old/build.zig", "new/build.zig" } }));
+    try stop(&h);
+}
+
 test "willRenameFiles: imports in a sub-project whose project is not loaded" {
     const zon = ".{ .name = .ex, .version = \"0.0.0\", .fingerprint = 0x078d741312340005, .minimum_zig_version = \"0.17.0\", " ++
         ".dependencies = .{ .lib = .{ .path = \"../..\" } }, .paths = .{\"\"} }\n";
