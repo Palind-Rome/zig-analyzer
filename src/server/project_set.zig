@@ -623,7 +623,8 @@ pub fn startWorkspace(server: *Server, root: []const u8) void {
         reportStartFailure(server, root, err, null);
         return;
     };
-    const added = blk: {
+    var placed: ?*Workspace = null;
+    {
         server.workspaces_mutex.lockUncancelable(server.io);
         defer server.workspaces_mutex.unlock(server.io);
         // The list takes over the reference returned by `start`. If the server began shutting down
@@ -635,12 +636,18 @@ pub fn startWorkspace(server: *Server, root: []const u8) void {
         // is seen here or it finds the project in the list.
         const added = !server.shutting_down and startsProject(server, root) and visibleFor(server, root) == null and
             (if (server.workspaces.append(server.gpa, ws)) |_| true else |_| false);
-        if (!added) ws.stop();
+        if (added) {
+            ws.acquire();
+            placed = ws;
+        } else ws.stop();
         ws.placed.set(server.io);
         if (!added) ws.release();
-        break :blk added;
-    };
-    if (added) health.changed(server);
+    }
+    if (placed) |w| {
+        defer w.release();
+        health.changed(server);
+        reconcileProjectSettings(server, w);
+    }
 }
 
 /// `root` is a root directory recorded as having a build.zig
@@ -1006,6 +1013,38 @@ pub fn clearProjectProblem(server: *Server, ws: *Workspace, kind: health.Kind) v
     if (changed) health.changed(server);
 }
 
+/// Applies the project configuration (`zig-analyzer.zon`) warnings of `ws` to health once `ws` is
+/// placed or attached as its project's current instance. Stale starts cannot create or clear a
+/// problem of a folder that was removed, or of a newer instance.
+fn reconcileProjectSettings(server: *Server, ws: *Workspace) void {
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var has_warning = false;
+    if (ws.project) |*project| if (project.warnings.len != 0) {
+        has_warning = true;
+        if (std.fs.path.join(server.gpa, &.{ ws.root, Server.Config.project_file })) |path| {
+            defer server.gpa.free(path);
+            w.print("{s}: ", .{path}) catch {};
+        } else |_| w.print("{s}: ", .{Server.Config.project_file}) catch {};
+        for (project.warnings, 0..) |msg, i| w.print("{s}{s}", .{ if (i > 0) "; " else "", msg }) catch break;
+    };
+    const message = w.buffered();
+    var changed = false;
+    {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        if (server.shutting_down or ws.isStopping() or !isCurrentLocked(server, ws)) return;
+        if (has_warning) {
+            changed = health.setQuiet(server, .settings, ws.root, message);
+            changed = health.recordWarningQuiet(server, .settings, message) or changed;
+        } else {
+            changed = health.clearQuiet(server, .settings, ws.root);
+        }
+    }
+    if (changed) health.changed(server);
+    if (has_warning) server.sendWarningMessage(message);
+}
+
 /// Reports that the build system of `root` could not be started. `owner` is the instance whose
 /// replacement is being started; null when no instance exists yet. Skips roots that were removed
 /// meanwhile.
@@ -1075,6 +1114,7 @@ pub fn restartWorkspace(server: *Server, ws: *Workspace, crash_restarts: u8) voi
         defer fresh.mutex.unlock(server.io);
         fresh.repeats = repeats;
     }
+    var placed: ?*Workspace = null;
     {
         server.workspaces_mutex.lockUncancelable(server.io);
         defer server.workspaces_mutex.unlock(server.io);
@@ -1094,8 +1134,14 @@ pub fn restartWorkspace(server: *Server, ws: *Workspace, crash_restarts: u8) voi
         }
         visible.successor = fresh;
         fresh.placed.set(server.io);
+        fresh.acquire();
+        placed = fresh;
     }
-    health.changed(server);
+    if (placed) |w| {
+        defer w.release();
+        health.changed(server);
+        reconcileProjectSettings(server, w);
+    }
 }
 
 /// When a new instance replaces the old one. `built`: the first build finished (or configuration
@@ -1445,4 +1491,57 @@ test "clearProjectProblem: a stopped owner cannot clear a replacement's start fa
     try server.workspaces.append(gpa, ws);
     clearProjectProblem(&server, ws, .project_failed);
     try std.testing.expectEqual(1, try problemCount(&server));
+}
+
+test "reconcileProjectSettings: stale starts neither create nor clear the settings problem" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer: transport.Writer = undefined;
+    var server: Server = undefined;
+    try testServer(&server, &out, &writer);
+    defer server.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+
+    const ws = try gpa.create(Workspace);
+    ws.* = .{
+        .server = &server,
+        .gpa = gpa,
+        .root = try gpa.dupe(u8, root),
+        .env = undefined,
+        .config = .{},
+        .project = try Server.Config.parseProject(gpa, ".{ .log = .{ .level = .err } }"),
+        .refs = .init(1),
+    };
+    // A start that has not been placed cannot record its configuration warnings
+    reconcileProjectSettings(&server, ws);
+    try std.testing.expectEqual(0, try problemCount(&server));
+
+    // Placed as the current instance, it records them
+    try server.workspaces.append(gpa, ws);
+    reconcileProjectSettings(&server, ws);
+    try std.testing.expectEqual(1, try problemCount(&server));
+
+    // A stale start without a configuration file cannot clear the current problem
+    const stale = try gpa.create(Workspace);
+    stale.* = .{
+        .server = &server,
+        .gpa = gpa,
+        .root = try gpa.dupe(u8, root),
+        .env = undefined,
+        .config = .{},
+        .refs = .init(1),
+    };
+    defer stale.release();
+    reconcileProjectSettings(&server, stale);
+    try std.testing.expectEqual(1, try problemCount(&server));
+
+    // Removing the configuration file of the current instance clears it
+    if (ws.project) |*p| p.deinit(gpa);
+    ws.project = null;
+    reconcileProjectSettings(&server, ws);
+    try std.testing.expectEqual(0, try problemCount(&server));
 }

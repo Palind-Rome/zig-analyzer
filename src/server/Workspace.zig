@@ -282,20 +282,14 @@ fn loadProjectConfig(server: *Server, root: []const u8) Allocator.Error!?Server.
     defer gpa.free(path);
     const text = Io.Dir.cwd().readFileAlloc(server.io, path, gpa, .limited(1 << 20)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound => {
-            health.clear(server, .settings, root);
-            return null;
-        },
+        error.FileNotFound => return null,
         else => {
             log.warn("{s}: cannot read: {t}", .{ path, err });
-            health.clear(server, .settings, root);
             return null;
         },
     };
     defer gpa.free(text);
-    const project = try Server.Config.parseProject(gpa, text);
-    server.reportConfigWarnings(path, &project, root);
-    return project;
+    return try Server.Config.parseProject(gpa, text);
 }
 
 /// Stops: immediately terminates maker and its child processes (an in-progress build does not
