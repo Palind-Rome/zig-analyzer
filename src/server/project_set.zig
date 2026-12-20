@@ -24,6 +24,7 @@ const config_sync = @import("config_sync.zig");
 const file_changes = @import("file_changes.zig");
 const indexing = @import("indexing.zig");
 const publishing = @import("publishing.zig");
+const health = @import("health.zig");
 const Pending = Server.Pending;
 const SubProjectWait = Server.SubProjectWait;
 const Toolchain = Server.Toolchain;
@@ -75,6 +76,7 @@ pub fn stopProjects(server: *Server) void {
     publishing.publishOpenFiles(server);
     // Open files are compiled in single-file mode instead
     server.single.reconcile();
+    health.clearProjects(server);
 }
 
 /// Starts projects for the root directories that have a build.zig (rechecked on disk: build.zig
@@ -173,7 +175,10 @@ pub fn refreshRoot(server: *Server, dir: []const u8) Allocator.Error!bool {
 }
 
 pub fn startProjects(server: *Server) void {
-    server.started = true;
+    if (!server.started) {
+        server.started = true;
+        if (server.config.load(.acquire).zig_path) |path| server.startup_zig_path = server.gpa.dupe(u8, path) catch null;
+    }
     server.busyBegin();
     server.bg_group.concurrent(server.io, startup, .{server}) catch |err| {
         endStartup(server);
@@ -220,10 +225,11 @@ fn startup(server: *Server) Io.Cancelable!void {
         if (@import("builtin").is_test and !@import("build_options").zig_tests) return;
         const message = std.fmt.allocPrint(server.gpa, "cannot run {s} env ({t}): the standard library, named modules, and compiler diagnostics are unavailable; set zig.path to the zig executable", .{ config.zig_path orelse "zig", err }) catch null;
         defer if (message) |m| server.gpa.free(m);
-        server.showWarning(message orelse "cannot run zig env: the standard library, named modules, and compiler diagnostics are unavailable; set zig.path to the zig executable");
+        health.report(server, .zig_env, null, message orelse "cannot run zig env: the standard library, named modules, and compiler diagnostics are unavailable; set zig.path to the zig executable");
         return;
     };
     const detected = ownEnv(server, queried) catch return log.err("out of memory while storing the zig environment", .{});
+    health.clear(server, .zig_env, null);
     {
         server.env_mutex.lockUncancelable(server.io);
         defer server.env_mutex.unlock(server.io);
@@ -254,7 +260,7 @@ fn startup(server: *Server) Io.Cancelable!void {
             const built = @import("builtin").zig_version_string;
             const message = std.fmt.allocPrint(server.gpa, version_mismatch_message, .{ env.version, built, built, env.version }) catch null;
             defer if (message) |m| server.gpa.free(m);
-            server.showWarningOnce(message orelse "zig version differs from the one zig-analyzer was built with");
+            health.report(server, .zig_version, null, message orelse "zig version differs from the one zig-analyzer was built with");
         }
         const exe = server.gpa.dupe(u8, env.zig_exe) catch return;
         server.db.beginWriteOf(comptime Db.inputSet(&.{live.LiveBackend}), .unordered);
@@ -372,7 +378,11 @@ fn applyZigPaths(server: *Server) Io.Cancelable!ZigPathsChange {
             return .{};
         };
     } else if (default_builtin) |p| gpa.free(p);
-    if (notes.end != 0) server.showWarning(notes.buffered());
+    if (notes.end != 0) {
+        health.report(server, .zig_paths, null, notes.buffered());
+    } else {
+        health.clear(server, .zig_paths, null);
+    }
     return change;
 }
 
@@ -606,6 +616,7 @@ pub fn startWorkspace(server: *Server, root: []const u8) void {
     }
     const ws = Workspace.start(server, root, 0) catch |err| {
         log.err("{s}: failed to start build system protocol: {t}", .{ root, err });
+        reportStartFailure(server, root, err);
         return;
     };
     server.workspaces_mutex.lockUncancelable(server.io);
@@ -875,6 +886,7 @@ fn removeProject(server: *Server, root: []const u8) void {
             break;
         };
     }
+    health.clearProject(server, root);
     const ws = removed orelse return;
     defer ws.release();
     wakeProjectWaiters(server);
@@ -910,6 +922,14 @@ pub fn didChangeWorkspaceFolders(server: *Server, arena: Allocator, params: type
 /// configuration finishes): meanwhile the list still holds the old instance, whose model, compile
 /// set and compiler diagnostics stay in effect, and build requests are forwarded to the new
 /// instance (see `requestBuild`).
+fn reportStartFailure(server: *Server, root: []const u8, err: anyerror) void {
+    if (server.isShuttingDown()) return;
+    var buf: [1024]u8 = undefined;
+    const message = std.fmt.bufPrint(&buf, "cannot start the build system of {s} ({t}): compiler diagnostics are unavailable", .{ root, err }) catch
+        "cannot start the build system: compiler diagnostics are unavailable";
+    health.report(server, .project_failed, root, message);
+}
+
 pub fn restartWorkspace(server: *Server, ws: *Workspace, crash_restarts: u8) void {
     // The maker exited while idle after a completed build, or before the first result of an
     // instance that was to repeat one: the new instance's first build repeats that build unless
@@ -941,6 +961,7 @@ pub fn restartWorkspace(server: *Server, ws: *Workspace, crash_restarts: u8) voi
     if (server.isShuttingDown()) return;
     const fresh = Workspace.start(server, ws.root, crash_restarts) catch |err| {
         log.err("{s}: failed to restart build system protocol: {t}", .{ ws.root, err });
+        reportStartFailure(server, ws.root, err);
         return;
     };
     {

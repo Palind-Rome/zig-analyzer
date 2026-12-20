@@ -57,6 +57,7 @@ pub const indexing = @import("indexing.zig");
 const project_set = @import("project_set.zig");
 const publishing = @import("publishing.zig");
 const slow_log = @import("slow_log.zig");
+const health_mod = @import("health.zig");
 
 const Edit = publishing.Edit;
 const OpenDoc = doc_sync.OpenDoc;
@@ -79,6 +80,7 @@ const requests = struct {
     const hover = @import("handlers/hover.zig");
     const inlay_hints = @import("handlers/inlay_hints.zig");
     const inspection = @import("handlers/inspection.zig");
+    const health = @import("handlers/health.zig");
     const navigation = @import("handlers/navigation.zig");
     const references = @import("handlers/references.zig");
     const rename = @import("handlers/rename.zig");
@@ -148,7 +150,7 @@ repeated_builds: std.atomic.Value(u64) = .init(0),
 /// Environment variables of the process: zig child processes are started with the zig path
 /// overrides applied on top of them (see `ZigEnv.withOverrides`)
 environ: std.process.Environ = .empty,
-/// Protects `detected_env`, `envs`, `toolchains`, and `warned`
+/// Protects `detected_env`, `envs`, and `toolchains`
 env_mutex: Io.Mutex = .init,
 /// The effective zig environment and what is derived from it (see `setToolchain`)
 toolchain: std.atomic.Value(*const Toolchain) = .init(&no_toolchain),
@@ -182,7 +184,6 @@ config_pulling: std.atomic.Value(bool) = .init(false),
 /// (see `wakeProjectWaiters`)
 project_wait_mutex: Io.Mutex = .init,
 project_wait_cond: Io.Condition = .init,
-warned: bool = false,
 workspaces_mutex: Io.Mutex = .init,
 /// Currently visible instance of each project (one reference held on each). Before an instance is
 /// used outside the lock, `acquire` it first.
@@ -193,6 +194,8 @@ shutting_down: bool = false,
 live_workspaces: std.atomic.Value(usize) = .init(0),
 
 progress: Progress = .{},
+/// Current problems and recent warnings (see `handlers/health.zig`)
+health: health_mod.Health = .{},
 
 /// Serializes module graph updates so that an older snapshot does not overwrite a newer one
 graph_mutex: Io.Mutex = .init,
@@ -270,6 +273,9 @@ parent_watch: ?Io.Future(void) = null,
 parent_process: ?*client_process.Watch = null,
 /// Projects have been started: changing zig.path after this requires restarting the server
 started: bool = false,
+/// The `zig.path` setting when projects were started (`started`); a later configuration with
+/// another path is reported until it is set back
+startup_zig_path: ?[]u8 = null,
 
 /// Serializes batches of external changes from reading the disk to applying them (see
 /// `file_changes.prepareFileChanges`): a batch that starts later waits for an earlier one, so the
@@ -601,6 +607,8 @@ pub fn deinit(server: *Server) void {
     server.semantic_cache.deinit(server.gpa);
     server.watched_built.deinit(server.gpa);
     server.progress.deinit(server.gpa);
+    server.health.deinit(server.gpa);
+    if (server.startup_zig_path) |p| server.gpa.free(p);
     for (server.configs.items) |c| {
         c.deinit(server.gpa);
         server.gpa.destroy(c);
@@ -786,6 +794,7 @@ const request_handlers = .{
     .{ "initialize", Mode.sync, initialize },
     .{ "shutdown", Mode.sync, shutdown },
     .{ "zig-analyzer/waitIdle", Mode.background, waitIdleRequest },
+    .{ "zig-analyzer/health", Mode.background, requests.health.healthRequest },
     .{ "zig-analyzer/status", Mode.read, requests.inspection.status },
     .{ "zig-analyzer/fileStatus", Mode.read, requests.inspection.fileStatus },
     .{ "zig-analyzer/packages", Mode.read, requests.inspection.packagesRequest },
@@ -1425,11 +1434,11 @@ fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams)
         var config: Config = Config.parse(server.gpa, options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidConfig => blk: {
-                server.showWarning("invalid zig-analyzer initializationOptions, using defaults");
+                health_mod.report(server, .invalid_settings, null, "invalid zig-analyzer initializationOptions, using defaults");
                 break :blk .{};
             },
         };
-        server.reportConfigWarnings("zig-analyzer settings", &config);
+        server.reportConfigWarnings("zig-analyzer settings", &config, null);
         config_sync.applyLogging(server, &config, config.log_file != null);
         config_sync.applyCacheLimits(server, &config);
         try config_sync.setConfig(server, config);
@@ -1583,6 +1592,7 @@ fn cancelRequest(server: *Server, _: Allocator, params: types.CancelParams) !voi
 fn initialized(server: *Server, arena: Allocator, _: types.InitializedParams) !void {
     if (server.initialized_received) return;
     server.initialized_received = true;
+    if (server.caps.health_changed) server.health.notify.store(true, .release);
     var registrations: std.ArrayList(types.Registration) = .empty;
     if (server.caps.register_config) try registrations.append(arena, .{ .id = "zig-analyzer/didChangeConfiguration", .method = "workspace/didChangeConfiguration" });
     if (server.caps.register_watch) {
@@ -1990,30 +2000,27 @@ pub fn isShuttingDown(server: *Server) bool {
 }
 
 /// Unknown entries and entries of the wrong type in the configuration: combined into one warning.
-/// Shows the problems in the configuration as one combined warning;
-/// `source` is where the configuration comes from (the client's
+/// Shows the problems in the configuration as one combined warning and records them as the
+/// current `.settings` problem of `root` (null for the client's settings, the project root for
+/// its `zig-analyzer.zon`); `source` is where the configuration comes from (the client's
 /// configuration or the path of a project configuration file).
-pub fn reportConfigWarnings(server: *Server, source: []const u8, config: *const Config) void {
-    if (config.warnings.len == 0) return;
+pub fn reportConfigWarnings(server: *Server, source: []const u8, config: *const Config, root: ?[]const u8) void {
+    if (config.warnings.len == 0) {
+        health_mod.clear(server, .settings, root);
+        return;
+    }
     var buf: [2048]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     w.print("{s}: ", .{source}) catch {};
     for (config.warnings, 0..) |msg, i| w.print("{s}{s}", .{ if (i > 0) "; " else "", msg }) catch break;
-    server.showWarning(w.buffered());
+    health_mod.report(server, .settings, root, w.buffered());
 }
 
-pub fn showWarning(server: *Server, message: []const u8) void {
+pub fn showWarning(server: *Server, source: health_mod.Source, message: []const u8) void {
     // Already shown to the user: the log is only a record
     log.info("shown to the user: {s}", .{message});
+    health_mod.recordWarning(server, source, message);
     server.sendNotification("window/showMessage", types.ShowMessageParams{ .type = .Warning, .message = message });
-}
-
-pub fn showWarningOnce(server: *Server, message: []const u8) void {
-    server.env_mutex.lockUncancelable(server.io);
-    const first = !server.warned;
-    server.warned = true;
-    server.env_mutex.unlock(server.io);
-    if (first) server.showWarning(message);
 }
 
 pub fn busyBegin(server: *Server) void {
@@ -2124,6 +2131,7 @@ test {
     _ = workspace_files;
     _ = Workspace;
     _ = slow_log;
+    _ = health_mod;
     _ = indexing;
     _ = doc_sync;
     _ = file_changes;
@@ -2137,6 +2145,7 @@ test {
     _ = requests.hover;
     _ = requests.inlay_hints;
     _ = requests.inspection;
+    _ = requests.health;
     _ = requests.navigation;
     _ = requests.references;
     _ = requests.rename;
@@ -2153,6 +2162,7 @@ test {
     _ = @import("remove_param_e2e_test.zig");
     _ = @import("unused_capture_e2e_test.zig");
     _ = @import("workspace_e2e_test.zig");
+    _ = @import("health_e2e_test.zig");
     _ = @import("maker_e2e_test.zig");
     _ = @import("auto_import_test.zig");
 }

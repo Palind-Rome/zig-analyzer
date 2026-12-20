@@ -35,6 +35,7 @@ const indexing = @import("indexing.zig");
 const project_set = @import("project_set.zig");
 const publishing = @import("publishing.zig");
 const origin = @import("origin.zig");
+const health = @import("health.zig");
 const bsp = za.project.bsp;
 const builtin = za.project.builtin;
 const ZigEnv = za.project.ZigEnv;
@@ -289,7 +290,7 @@ fn loadProjectConfig(server: *Server, root: []const u8) Allocator.Error!?Server.
     };
     defer gpa.free(text);
     const project = try Server.Config.parseProject(gpa, text);
-    server.reportConfigWarnings(path, &project);
+    server.reportConfigWarnings(path, &project, root);
     return project;
 }
 
@@ -575,6 +576,25 @@ pub fn isLoading(ws: *Workspace) bool {
     return !ws.load_done;
 }
 
+/// Current activity of a project instance, for the health request
+pub const Activity = enum { loading, building, idle };
+
+pub fn activity(ws: *Workspace) Activity {
+    ws.mutex.lockUncancelable(ws.server.io);
+    defer ws.mutex.unlock(ws.server.io);
+    if (!ws.load_done) return .loading;
+    return if (ws.building) .building else .idle;
+}
+
+/// Number of source files in the compile set (including the standard library and dependencies);
+/// null before it is computed
+pub fn sourceFileCount(ws: *Workspace) ?usize {
+    ws.mutex.lockUncancelable(ws.server.io);
+    defer ws.mutex.unlock(ws.server.io);
+    const set = &(ws.compile_set orelse return null);
+    return set.files.count();
+}
+
 /// The maker has read the build graph or failed to (see `configure_ended`)
 fn endConfigure(ws: *Workspace) void {
     ws.mutex.lockUncancelable(ws.server.io);
@@ -733,7 +753,7 @@ fn run(ws: *Workspace) Io.Cancelable!void {
                 if (next > max_crash_restarts) {
                     // A failure of the maker, shown to the user: not an error of the server
                     log.warn("{s}: build system exited unexpectedly: {t} ({?t})", .{ ws.root, err, client.readError() });
-                    ws.server.showWarning("zig build keeps exiting unexpectedly, compiler diagnostics are unavailable until build.zig is saved");
+                    health.report(ws.server, .project_failed, ws.root, "zig build keeps exiting unexpectedly, compiler diagnostics are unavailable until build.zig is saved");
                     project_set.abandon(ws.server, ws);
                 } else {
                     log.info("{s}: build system exited unexpectedly ({t}, {?t}), restarting", .{ ws.root, err, client.readError() });
@@ -802,7 +822,7 @@ fn reportConfigureExit(ws: *Workspace, client: *bsp.Client) void {
         bsp.failureSummary(output) orelse "it exited without giving a reason",
     }) catch null;
     defer if (message) |m| gpa.free(m);
-    ws.server.showWarning(message orelse "zig build cannot configure the project; compiler diagnostics are unavailable until build.zig or the build settings change");
+    health.report(ws.server, .project_failed, ws.root, message orelse "zig build cannot configure the project; compiler diagnostics are unavailable until build.zig or the build settings change");
     project_set.abandon(ws.server, ws);
 }
 
@@ -822,6 +842,9 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
     switch (event.*) {
         .handshake => |h| if (h.version != bsp.protocol_version) {
             log.err("{s}: build system protocol version {d} does not match supported version {d}", .{ ws.root, h.version, bsp.protocol_version });
+            var buf: [512]u8 = undefined;
+            health.report(ws.server, .project_failed, ws.root, std.fmt.bufPrint(&buf, "zig build speaks build system protocol version {d}, but zig-analyzer supports version {d} for {s}; compiler diagnostics are unavailable", .{ h.version, bsp.protocol_version, ws.root }) catch
+                "zig build speaks an unsupported build system protocol version; compiler diagnostics are unavailable");
             ws.stop();
             project_set.abandon(ws.server, ws);
         },
@@ -835,7 +858,7 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
                     // Cannot build without a model: end loading and stop maker, and finish with no
                     // compile result (clears earlier compiler diagnostics)
                     var buf: [512]u8 = undefined;
-                    ws.server.showWarning(std.fmt.bufPrint(&buf, "cannot read the build graph of {s} ({t}): compiler diagnostics are unavailable until build.zig is saved", .{ ws.root, err }) catch
+                    health.report(ws.server, .project_failed, ws.root, std.fmt.bufPrint(&buf, "cannot read the build graph of {s} ({t}): compiler diagnostics are unavailable until build.zig is saved", .{ ws.root, err }) catch
                         "cannot read the build graph: compiler diagnostics are unavailable until build.zig is saved");
                     ws.endLoading("Failed to read the build graph");
                     ws.stop();
@@ -852,7 +875,9 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
             {
                 if (try model.setDiagnosticsSteps(ws.gpa, ws.config.diagnostics_steps) != 0) {
                     var buf: [256]u8 = undefined;
-                    ws.server.showWarning(std.fmt.bufPrint(&buf, "some diagnostics.steps are not steps of {s}, they are ignored", .{ws.root}) catch "some diagnostics.steps are not steps of the project, they are ignored");
+                    health.report(ws.server, .diagnostics_steps, ws.root, std.fmt.bufPrint(&buf, "some diagnostics.steps are not steps of {s}, they are ignored", .{ws.root}) catch "some diagnostics.steps are not steps of the project, they are ignored");
+                } else {
+                    health.clear(ws.server, .diagnostics_steps, ws.root);
                 }
             }
             const identity = cacheIdentity(io, model.local_cache_root);
@@ -889,6 +914,8 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
             // whole build to finish
             ws.promote(.configured);
             ws.endLoading("Done");
+            health.clear(ws.server, .project_failed, ws.root);
+            health.clear(ws.server, .build_step, ws.root);
             ws.requestBuild();
         },
         .configuration_failed => |*eb| {
@@ -914,8 +941,15 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
                     else
                         try std.fmt.allocPrint(ws.gpa, "zig build cannot load {s} (build.zig.zon or a dependency may have errors), run zig build there to see why", .{ws.root});
                     defer ws.gpa.free(message);
-                    ws.server.showWarning(message);
+                    health.report(ws.server, .project_failed, ws.root, message);
                 }
+            }
+            if (eb.errorMessageCount() != 0) {
+                var buf: [512]u8 = undefined;
+                const message = std.fmt.bufPrint(&buf, "zig build cannot configure {s}: build.zig has errors", .{ws.root}) catch
+                    "zig build cannot configure the project: build.zig has errors";
+                health.set(ws.server, .project_failed, ws.root, message);
+                health.recordWarning(ws.server, .project, message);
             }
             try ws.bundles.append(ws.gpa, eb.*);
             eb.* = .empty;
@@ -1065,6 +1099,7 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
             }
             var errors: u32 = 0;
             for (ws.bundles.items) |eb| errors += eb.errorMessageCount();
+            var silent_key: u64 = 0;
             var warning_buf: [768]u8 = undefined;
             var warning: ?[]const u8 = null;
             var buf: [256]u8 = undefined;
@@ -1094,6 +1129,7 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
                     w.print("{s}{s} failed", .{ if (w.end == 0) "" else "; ", name }) catch {};
                 };
                 const key = if (count == 0) 0 else hasher.final() | 1;
+                silent_key = key;
                 if (key != 0 and key != ws.silent_warned) {
                     var more_buf: [32]u8 = undefined;
                     const more = if (count > 1) std.fmt.bufPrint(&more_buf, " (and {d} more)", .{count - 1}) catch "" else "";
@@ -1106,7 +1142,11 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
                 end_message = if (w.end == 0) "Done" else w.buffered();
             }
             ws.server.progress.end(ws.server, progress, end_message);
-            if (warning) |message| ws.server.showWarning(message);
+            if (warning) |message| {
+                health.report(ws.server, .build_step, ws.root, message);
+            } else if (silent_key == 0) {
+                health.clear(ws.server, .build_step, ws.root);
+            }
             try ws.finishBuild();
             ws.generated_dirty = false;
             try ws.recomputeCompileSet();

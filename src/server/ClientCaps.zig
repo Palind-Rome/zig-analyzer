@@ -59,8 +59,14 @@ signature_markdown: bool = true,
 /// client looks up and may find at an earlier parameter with the same text
 signature_label_offsets: bool = false,
 completion_markdown: bool = true,
+/// The client accepts `zig-analyzer/healthChanged` notifications
+/// (`experimental["zig-analyzer/healthChanged"]` is true)
+health_changed: bool = false,
 
 pub fn read(caps: *ClientCaps, client: types.ClientCapabilities) void {
+    if (client.experimental) |experimental| if (experimental == .object) {
+        if (experimental.object.get("zig-analyzer/healthChanged")) |v| caps.health_changed = v == .bool and v.bool;
+    };
     if (client.workspace) |ws| {
         caps.pull_config = ws.configuration orelse false;
         if (ws.didChangeConfiguration) |d| caps.register_config = d.dynamicRegistration orelse false;
