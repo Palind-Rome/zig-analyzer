@@ -78,6 +78,7 @@ fn applyConfig(server: *Server, fresh: Config) Allocator.Error!void {
     applyLogging(server, &new, log_file_changed);
     applyCacheLimits(server, &new);
     try setConfig(server, new);
+    if (log_file_changed or zig_changed or zig_paths_changed or build_changed or sub_projects_changed) health.changed(server);
     project_set.wakeProjectWaiters(server);
     if (inactive_changed or naming_changed or unused_changed or lint_changed) publishing.publishOpenFiles(server);
     if (watcher_changed) file_changes.resyncWatcher(server);

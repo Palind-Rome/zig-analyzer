@@ -103,10 +103,17 @@ pub fn changed(server: *Server) void {
 
 /// Adds a warning to the history
 pub fn recordWarning(server: *Server, source: Source, message: []const u8) void {
+    if (recordWarningQuiet(server, source, message)) changed(server);
+}
+
+/// Adds a warning to the history without sending `healthChanged`; returns whether it was added
+pub fn recordWarningQuiet(server: *Server, source: Source, message: []const u8) bool {
     const at_ms: i64 = @intCast(@divFloor(Io.Clock.real.now(server.io).nanoseconds, std.time.ns_per_ms));
-    server.health.addWarning(server.io, server.gpa, .{ .at_ms = at_ms, .source = source, .message = message }) catch
-        return log.err("out of memory while recording a warning", .{});
-    changed(server);
+    server.health.addWarning(server.io, server.gpa, .{ .at_ms = at_ms, .source = source, .message = message }) catch {
+        log.err("out of memory while recording a warning", .{});
+        return false;
+    };
+    return true;
 }
 
 fn addWarning(health: *Health, io: Io, gpa: Allocator, warning: Warning) Allocator.Error!void {
@@ -122,25 +129,43 @@ fn addWarning(health: *Health, io: Io, gpa: Allocator, warning: Warning) Allocat
 
 /// Records a problem that holds until `clear`, without showing it
 pub fn set(server: *Server, kind: Kind, root: ?[]const u8, message: []const u8) void {
-    const differs = server.health.put(server.io, server.gpa, .{ .kind = kind, .root = root, .message = message }) catch
-        return log.err("out of memory while recording a problem", .{});
-    if (differs) changed(server);
+    if (setQuiet(server, kind, root, message)) changed(server);
+}
+
+/// Records a problem without sending `healthChanged`; returns whether it changed
+pub fn setQuiet(server: *Server, kind: Kind, root: ?[]const u8, message: []const u8) bool {
+    return server.health.put(server.io, server.gpa, .{ .kind = kind, .root = root, .message = message }) catch {
+        log.err("out of memory while recording a problem", .{});
+        return false;
+    };
 }
 
 /// Records a problem that holds until `clear`, and shows it to the user as a warning
 pub fn report(server: *Server, kind: Kind, root: ?[]const u8, message: []const u8) void {
-    set(server, kind, root, message);
-    server.showWarning(kind.source(), message);
+    const problem_changed = setQuiet(server, kind, root, message);
+    const warning_recorded = recordWarningQuiet(server, kind.source(), message);
+    if (problem_changed or warning_recorded) changed(server);
+    server.sendWarningMessage(message);
 }
 
 /// The problem no longer holds
 pub fn clear(server: *Server, kind: Kind, root: ?[]const u8) void {
-    if (server.health.remove(server.io, server.gpa, kind, root)) changed(server);
+    if (clearQuiet(server, kind, root)) changed(server);
+}
+
+/// Removes a problem without sending `healthChanged`; returns whether it was present
+pub fn clearQuiet(server: *Server, kind: Kind, root: ?[]const u8) bool {
+    return server.health.remove(server.io, server.gpa, kind, root);
 }
 
 /// Removes the problems of all projects (for example when build system integration is turned
 /// off)
 pub fn clearProjects(server: *Server) void {
+    if (clearProjectsQuiet(server)) changed(server);
+}
+
+/// Removes the problems of all projects without sending `healthChanged`
+pub fn clearProjectsQuiet(server: *Server) bool {
     const health = &server.health;
     var removed = false;
     {
@@ -154,11 +179,16 @@ pub fn clearProjects(server: *Server) void {
             } else i += 1;
         }
     }
-    if (removed) changed(server);
+    return removed;
 }
 
 /// The project of `root` was removed: its problems go with it
 pub fn clearProject(server: *Server, root: []const u8) void {
+    if (clearProjectQuiet(server, root)) changed(server);
+}
+
+/// Removes the problems of the project of `root` without sending `healthChanged`
+pub fn clearProjectQuiet(server: *Server, root: []const u8) bool {
     const health = &server.health;
     var removed = false;
     {
@@ -173,7 +203,7 @@ pub fn clearProject(server: *Server, root: []const u8) void {
             } else i += 1;
         }
     }
-    if (removed) changed(server);
+    return removed;
 }
 
 /// Returns whether anything changed

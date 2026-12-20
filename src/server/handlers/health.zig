@@ -12,6 +12,8 @@ const Workspace = @import("../Workspace.zig");
 const health = @import("../health.zig");
 const config_sync = @import("../config_sync.zig");
 const project_set = @import("../project_set.zig");
+const Vfs = za.base.Vfs;
+const Style = za.base.uri.Style;
 const HandlerError = Server.HandlerError;
 
 const Level = enum { ok, loading, warning, @"error" };
@@ -93,9 +95,30 @@ pub fn healthRequest(server: *Server, arena: Allocator, _: void) HandlerError!He
     const config = server.config.load(.acquire);
     const starting = !server.startup_ended.load(.acquire);
     const env = project_set.zigEnv(server);
-    const projects = try listProjects(server, arena, starting);
+    const listed = try listProjects(server, arena, starting);
     // After the project states: a failure is recorded before the load ends
     const recorded = try server.health.snapshot(server.io, arena);
+    var project_list: std.ArrayList(Project) = .empty;
+    try project_list.appendSlice(arena, listed);
+    for (recorded.problems) |r| {
+        if (r.kind != .project_failed) continue;
+        const root = r.root orelse continue;
+        const present = for (project_list.items) |p| {
+            if (server.vfs.samePath(p.root, root)) break true;
+        } else false;
+        // A sub-project that failed to start has no `Workspace` instance, only its problem.
+        // Include it while it is still an active project; problems of removed projects are left out.
+        if (present or !project_set.isProjectActive(server, root)) continue;
+        try project_list.append(arena, .{
+            .root = root,
+            .sub_project = !project_set.isProjectRoot(server, root),
+            .state = .failed,
+            .reason = null,
+            .source_files = null,
+            .last_build = null,
+        });
+    }
+    const projects = project_list.items;
 
     var problems: std.ArrayList(Problem) = .empty;
     for (projects) |*p| if (p.state != .loading) for (recorded.problems) |r| {
@@ -146,7 +169,9 @@ pub fn healthRequest(server: *Server, arena: Allocator, _: void) HandlerError!He
     };
     const text = try report(arena, &result);
     const home = server.environ.getAlloc(arena, if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") catch "";
-    result.report = try hideHome(arena, text, home);
+    const dir = std.mem.trimEnd(u8, home, "/\\");
+    const case: Vfs.CaseMode = if (dir.len != 0) server.vfs.caseOf(dir) else .sensitive;
+    result.report = try hideHome(arena, text, home, case, server.vfs.style);
     return result;
 }
 
@@ -299,22 +324,41 @@ fn writeTime(w: *std.Io.Writer, at_ms: i64) std.Io.Writer.Error!void {
 }
 
 /// `text` with paths in the directory `home` starting with `~`: the report is pasted in public, and
-/// the home directory usually contains the user's name
-fn hideHome(arena: Allocator, text: []const u8, home: []const u8) Allocator.Error![]const u8 {
+/// the home directory usually contains the user's name. Matches with the case and separator rules
+/// of the file system, so an equivalent spelling on a case-insensitive volume is hidden too.
+fn hideHome(arena: Allocator, text: []const u8, home: []const u8, case: Vfs.CaseMode, style: Style) Allocator.Error![]const u8 {
     const dir = std.mem.trimEnd(u8, home, "/\\");
-    if (dir.len == 0) return text;
+    if (dir.len == 0 or text.len < dir.len) return text;
     var out: std.ArrayList(u8) = .empty;
-    var rest = text;
-    while (std.mem.indexOf(u8, rest, dir)) |i| {
-        const end = i + dir.len;
-        // Not a directory whose name only starts the same, or a longer path that ends the same
-        const whole = (end == rest.len or !isNameByte(rest[end])) and (i == 0 or !isNameByte(rest[i - 1]));
-        try out.appendSlice(arena, rest[0..i]);
-        try out.appendSlice(arena, if (whole) "~" else dir);
-        rest = rest[end..];
+    var i: usize = 0;
+    while (i < text.len) {
+        if (i + dir.len <= text.len and homeAt(text[i .. i + dir.len], dir, case, style) and
+            // Not a directory whose name only starts the same, or a longer path that ends the same
+            (i == 0 or !isNameByte(text[i - 1])) and
+            (i + dir.len == text.len or !isNameByte(text[i + dir.len])))
+        {
+            try out.append(arena, '~');
+            i += dir.len;
+        } else {
+            try out.append(arena, text[i]);
+            i += 1;
+        }
     }
-    try out.appendSlice(arena, rest);
     return out.items;
+}
+
+fn homeAt(text: []const u8, dir: []const u8, case: Vfs.CaseMode, style: Style) bool {
+    for (text, dir) |a, b| {
+        if (a == b) continue;
+        if (case == .insensitive and std.ascii.toLower(a) == std.ascii.toLower(b)) continue;
+        if (style == .windows and isPathSep(a) and isPathSep(b)) continue;
+        return false;
+    }
+    return true;
+}
+
+fn isPathSep(c: u8) bool {
+    return c == '/' or c == '\\';
 }
 
 fn isNameByte(c: u8) bool {
@@ -326,10 +370,16 @@ test hideHome {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("~/code: ok, ~", try hideHome(a, "/home/al/code: ok, /home/al", "/home/al/"));
-    try testing.expectEqualStrings("/home/alice and /mnt/home/al", try hideHome(a, "/home/alice and /mnt/home/al", "/home/al"));
-    try testing.expectEqualStrings("/x", try hideHome(a, "/x", "/"));
-    try testing.expectEqualStrings("/x", try hideHome(a, "/x", ""));
+    try testing.expectEqualStrings("~/code: ok, ~", try hideHome(a, "/home/al/code: ok, /home/al", "/home/al/", .sensitive, .posix));
+    try testing.expectEqualStrings("/home/alice and /mnt/home/al", try hideHome(a, "/home/alice and /mnt/home/al", "/home/al", .sensitive, .posix));
+    try testing.expectEqualStrings("/x", try hideHome(a, "/x", "/", .sensitive, .posix));
+    try testing.expectEqualStrings("/x", try hideHome(a, "/x", "", .sensitive, .posix));
+    try testing.expectEqualStrings("/HOME/AL/x", try hideHome(a, "/HOME/AL/x", "/home/al", .sensitive, .posix));
+    try testing.expectEqualStrings("~/x", try hideHome(a, "/HOME/AL/x", "/home/al", .insensitive, .posix));
+    // Equivalent spelling on Windows: case and separator differences
+    try testing.expectEqualStrings("~\\project", try hideHome(a, "c:\\Users\\Alice\\project", "C:\\Users\\Alice", .insensitive, .windows));
+    try testing.expectEqualStrings("~/project", try hideHome(a, "C:/users/alice/project", "C:\\Users\\Alice", .insensitive, .windows));
+    try testing.expectEqualStrings("C:\\Users\\Alice2\\x", try hideHome(a, "C:\\Users\\Alice2\\x", "C:\\Users\\Alice", .insensitive, .windows));
 }
 
 test writeTime {

@@ -7,6 +7,7 @@ const testing = std.testing;
 const za = @import("../zig_analyzer.zig");
 const fixture = za.project.fixture;
 const Harness = @import("test_harness.zig").Harness;
+const project_set = @import("project_set.zig");
 
 const Empty = struct {};
 
@@ -162,6 +163,46 @@ test "health: invalid settings are a warning and clear when fixed" {
     result = try health(&h);
     try testing.expectEqualStrings("ok", result.object.get("level").?.string);
     try testing.expectEqual(0, result.object.get("problems").?.array.items.len);
+    try shutdown(&h);
+}
+
+test "health: deleting zig-analyzer.zon clears its settings problem" {
+    var project = try fixture.Project.create(&.{
+        .{ .path = "build.zig", .text =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const exe = b.addExecutable(.{ .name = "t", .root_module = b.createModule(.{
+        \\        .root_source_file = b.path("main.zig"),
+        \\        .target = b.graph.host,
+        \\    }) });
+        \\    b.installArtifact(exe);
+        \\}
+        \\
+        },
+        .{ .path = "main.zig", .text = "pub fn main() void {}\n" },
+        .{ .path = "zig-analyzer.zon", .text = ".{ .log = .{ .level = .err } }\n" },
+    });
+    defer project.deinit();
+    var h: Harness = undefined;
+    try h.start();
+    defer h.finish();
+    const a = h.arena.allocator();
+    try initializeWith(&h, project.root, null);
+    try waitIdle(&h);
+    var result = try health(&h);
+    try testing.expectEqualStrings("warning", result.object.get("level").?.string);
+    try testing.expect(findProblem(result, "warning", "settings") != null);
+    try testing.expect(hasWarning(result, "settings", "cannot be set in zig-analyzer.zon"));
+
+    const zon_path = try project.path(a, "zig-analyzer.zon");
+    try project.tmp.dir.deleteFile(testing.io, "zig-analyzer.zon");
+    try h.notify("workspace/didChangeWatchedFiles", .{ .changes = &.{.{ .uri = try za.base.uri.fromPath(a, zon_path), .type = 3 }} });
+    try waitIdle(&h);
+    result = try health(&h);
+    try testing.expectEqualStrings("ok", result.object.get("level").?.string);
+    try testing.expectEqual(0, result.object.get("problems").?.array.items.len);
+    // The warning remains in the history
+    try testing.expect(hasWarning(result, "settings", "cannot be set in zig-analyzer.zon"));
     try shutdown(&h);
 }
 
@@ -345,6 +386,38 @@ const gated_build =
     \\
 ;
 
+const gate_timeout_s = 300;
+
+/// Waits while the gated project's build system has not opened the gate yet; fails when the
+/// project is no longer loading or the timeout passes
+fn awaitGate(h: *Harness, started: std.Io.Clock.Timestamp) !void {
+    if (!project_set.projectsPending(&h.server)) return error.ProjectLoadEnded;
+    if (started.untilNow(testing.io).raw.toSeconds() >= gate_timeout_s) return error.Timeout;
+    try testing.io.sleep(.fromMilliseconds(10), .awake);
+}
+
+/// Writes to the gate FIFO without blocking: a blocking open for writing would wait forever when
+/// no reader exists, for example when the build ended before reaching the gate
+fn writeGate(h: *Harness, path: []const u8) !void {
+    const posix = std.posix;
+    // Close-on-exec: a copy of the write end in a process the server starts meanwhile would keep
+    // the build from reading the end of the file
+    const flags: posix.O = .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true };
+    const started = std.Io.Clock.Timestamp.now(testing.io, .awake);
+    const fd = while (true) {
+        break posix.openat(posix.AT.FDCWD, path, flags, 0) catch |err| switch (err) {
+            error.NoDevice => {
+                try awaitGate(h, started);
+                continue;
+            },
+            else => |e| return e,
+        };
+    };
+    const gate: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer gate.close(testing.io);
+    try gate.writeStreamingAll(testing.io, "x");
+}
+
 test "health: the request answers while a project is loading" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project = try fixture.Project.create(&.{
@@ -363,7 +436,12 @@ test "health: the request answers while a project is loading" {
     var h: Harness = undefined;
     try h.start();
     defer h.finish();
-    try initializeWith(&h, project.root, null);
+    const a = h.arena.allocator();
+    _ = try h.request("initialize", .{
+        .rootUri = try za.base.uri.fromPath(a, project.root),
+        .capabilities = .{ .experimental = try jsonValue(&h, "{\"zig-analyzer/healthChanged\": true}") },
+    });
+    try h.notify("initialized", Empty{});
 
     // build() is blocked reading the FIFO, so the project cannot finish loading; the health
     // request still answers at once with the snapshot
@@ -376,17 +454,14 @@ test "health: the request answers while a project is loading" {
     try testing.expect(p.object.get("last_build") == null);
     try testing.expectEqual(0, result.object.get("problems").?.array.items.len);
 
-    // Release the gate: the project finishes loading
-    {
-        const run = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "sh", "-c", "printf x > \"$1\"", "sh", fifo } });
-        defer testing.allocator.free(run.stdout);
-        defer testing.allocator.free(run.stderr);
-        try testing.expect(run.term == .exited and run.term.exited == 0);
-    }
+    // Release the gate: the project finishes loading and healthChanged reports it
+    const before = (try h.notifications("zig-analyzer/healthChanged")).len;
+    try writeGate(&h, fifo);
     try waitIdle(&h);
     const loaded = try health(&h);
     try testing.expectEqualStrings("ok", loaded.object.get("level").?.string);
     try testing.expectEqualStrings("loaded", projectState(try projectFor(&h, loaded, project.root)));
+    try testing.expect((try h.notifications("zig-analyzer/healthChanged")).len > before);
     try shutdown(&h);
 }
 
@@ -408,13 +483,14 @@ fn checkHealthChanged(opted_in: bool) !void {
     }
     try h.notify("initialized", Empty{});
     try waitIdle(&h);
-    try testing.expectEqual(0, (try h.notifications("zig-analyzer/healthChanged")).len);
+    const before = (try h.notifications("zig-analyzer/healthChanged")).len;
+    if (opted_in) try testing.expect(before > 0) else try testing.expectEqual(0, before);
 
     // An invalid configuration raises a warning, which changes the health
     try h.notify("workspace/didChangeConfiguration", .{ .settings = try jsonValue(&h, "\"invalid\"") });
     try waitIdle(&h);
     const notifications = try h.notifications("zig-analyzer/healthChanged");
-    if (opted_in) try testing.expect(notifications.len > 0) else try testing.expectEqual(0, notifications.len);
+    if (opted_in) try testing.expect(notifications.len > before) else try testing.expectEqual(0, notifications.len);
     try shutdown(&h);
 }
 

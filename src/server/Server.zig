@@ -646,6 +646,7 @@ pub fn run(server: *Server, reader: *Io.Reader) !u8 {
         if (try server.processMessage(arena, body) == .exit) break;
     }
     server.cancelAllPending();
+    server.health.notify.store(false, .release);
     config_sync.abandonConfigRequests(server);
     server.group.await(server.io) catch {};
     project_set.stopWorkspaces(server);
@@ -1507,6 +1508,7 @@ fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams)
 }
 
 fn shutdown(server: *Server, _: Allocator, _: void) HandlerError!void {
+    server.health.notify.store(false, .release);
     // First release the waits that depend on the main loop: if the client never answered a
     // configuration request, stop waiting for it. After this the main loop blocks on await and
     // cannot handle a late response, so an in-flight `waitIdle` request can only end through this.
@@ -2017,9 +2019,14 @@ pub fn reportConfigWarnings(server: *Server, source: []const u8, config: *const 
 }
 
 pub fn showWarning(server: *Server, source: health_mod.Source, message: []const u8) void {
+    health_mod.recordWarning(server, source, message);
+    server.sendWarningMessage(message);
+}
+
+/// Shows a warning without recording it (`showWarning` records it in the health history)
+pub fn sendWarningMessage(server: *Server, message: []const u8) void {
     // Already shown to the user: the log is only a record
     log.info("shown to the user: {s}", .{message});
-    health_mod.recordWarning(server, source, message);
     server.sendNotification("window/showMessage", types.ShowMessageParams{ .type = .Warning, .message = message });
 }
 
