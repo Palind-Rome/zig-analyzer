@@ -334,8 +334,7 @@ fn hideHome(arena: Allocator, text: []const u8, home: []const u8, case: Vfs.Case
     while (i < text.len) {
         if (i + dir.len <= text.len and homeAt(text[i .. i + dir.len], dir, case, style) and
             // Not a directory whose name only starts the same, or a longer path that ends the same
-            (i == 0 or !isNameByte(text[i - 1])) and
-            (i + dir.len == text.len or !isNameByte(text[i + dir.len])))
+            (i == 0 or !isNameByte(text[i - 1])) and homeEndsAt(text[i + dir.len ..], style))
         {
             try out.append(arena, '~');
             i += dir.len;
@@ -361,6 +360,21 @@ fn isPathSep(c: u8) bool {
     return c == '/' or c == '\\';
 }
 
+/// Whether the home directory ends before `rest`: the next byte separates a path component or
+/// ends a path written in prose. Other bytes continue the directory's name (as in `/home/me+x`).
+fn homeEndsAt(rest: []const u8, style: Style) bool {
+    if (rest.len == 0) return true;
+    const c = rest[0];
+    if (c == '/' or (style == .windows and c == '\\')) return true;
+    // A period followed by a name byte continues the directory's name (as in `/home/me.old`);
+    // at the end of the path it is sentence punctuation
+    if (c == '.') return rest.len == 1 or !isNameByte(rest[1]);
+    return std.ascii.isWhitespace(c) or switch (c) {
+        '"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ':', ';', '!', '?' => true,
+        else => false,
+    };
+}
+
 fn isNameByte(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c >= 0x80;
 }
@@ -380,6 +394,11 @@ test hideHome {
     try testing.expectEqualStrings("~\\project", try hideHome(a, "c:\\Users\\Alice\\project", "C:\\Users\\Alice", .insensitive, .windows));
     try testing.expectEqualStrings("~/project", try hideHome(a, "C:/users/alice/project", "C:\\Users\\Alice", .insensitive, .windows));
     try testing.expectEqualStrings("C:\\Users\\Alice2\\x", try hideHome(a, "C:\\Users\\Alice2\\x", "C:\\Users\\Alice", .insensitive, .windows));
+    // Punctuation can be part of the sibling directory's name; closing delimiters end the path
+    try testing.expectEqualStrings("/home/al+old/x and /home/al+x", try hideHome(a, "/home/al+old/x and /home/al+x", "/home/al", .sensitive, .posix));
+    try testing.expectEqualStrings("/home/al.old/x", try hideHome(a, "/home/al.old/x", "/home/al", .sensitive, .posix));
+    try testing.expectEqualStrings("\"~\", '~', (~), ~:", try hideHome(a, "\"/home/al\", '/home/al', (/home/al), /home/al:", "/home/al", .sensitive, .posix));
+    try testing.expectEqualStrings("/home/al\\x", try hideHome(a, "/home/al\\x", "/home/al", .sensitive, .posix));
 }
 
 test writeTime {
