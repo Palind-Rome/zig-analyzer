@@ -49,7 +49,7 @@ The allocator over 240 rounds (`BENCH_SESSION=240`; macOS, with the analyzer its
 
 All edit → diagnostics times include the 50 ms debounce.
 
-The completion numbers in this section and in Targets and results are measured without snippets (`BENCH_CONFIG='{"completion":{"snippets":false}}'`); the benchmark client declares `snippetSupport` and uses snippets by default, and their cost is described in `docs/features/completion.md`.
+The completion numbers in this section and in Targets and results are measured without snippets (`BENCH_CONFIG='{"completion":{"snippets":false,"call_snippets":false}}'`); the benchmark client declares `snippetSupport` and uses snippets by default, and their cost is described in `docs/features/completion.md`.
 
 ### Semantic tokens
 

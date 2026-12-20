@@ -11,8 +11,9 @@
 //! `addKeywords` and `addPrimitives`); after `.` on a pointer, an optional, or an error union,
 //! postfix completions follow the members (see `addPostfix`).
 //! No completion in comments and strings (other than `@import("` and the paths of `build.zig.zon`).
-//! With snippets, functions and builtins complete as calls (see `addCallSnippets`), and common
-//! snippets are also offered where a statement or a declaration starts (see `addKeywordSnippets`).
+//! With `call_snippets`, functions and builtins complete as calls (see `addCallSnippets`); with
+//! `snippets`, common snippets are offered where a statement or a declaration starts (see
+//! `addKeywordSnippets`), along with `.try` and `.catch` postfix snippets (see `addPostfix`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -61,11 +62,12 @@ pub const Options = struct {
     /// A new import added by auto-import is placed where it belongs in an organized import block
     /// (configuration `imports.*`)
     imports: @import("../ide_db/organize_imports.zig").Options = .{},
-    /// Use snippets (the client supports them and they are enabled): functions complete as calls,
-    /// and common snippets are offered where a statement or a declaration starts
+    /// Offer statement, declaration, and postfix (`.try`, `.catch`) snippets (when the client
+    /// supports snippets and they are enabled)
     snippets: bool = false,
-    /// With `snippets`, functions and builtins complete as calls; otherwise as their name alone
-    call_snippets: bool = true,
+    /// Functions and builtins complete as calls (when the client supports snippets and they are
+    /// enabled); otherwise as their name alone
+    call_snippets: bool = false,
     /// Call snippets insert a placeholder for each argument; otherwise only the parentheses
     argument_placeholders: bool = true,
     /// Complete only paths (`@import` strings and the paths of `build.zig.zon`), with no items
@@ -165,22 +167,22 @@ pub fn complete(r: *Resolver, file: FileId, offset: u32, options: Options) resol
     };
     var items: std.ArrayList(Item) = .empty;
     try items.appendSlice(r.arena, base);
-    if (pos) |p| {
+    if (!visible.quoted) if (pos) |p| {
         try addKeywords(r.arena, text, visible, p, &items);
         try addPrimitives(r, visible, p, &items);
-    }
+    };
     try addPostfix(r, text, root, visible, options.snippets, &items);
     // Before a number, every item replaces it: a client that finds the word to replace by its own
     // rules would take only the `1` of `1.5`
-    if (pos) |p| {
+    if (!visible.quoted) if (pos) |p| {
         if (p.cursor == p.start and p.start < p.end and std.ascii.isDigit(text[p.start])) {
             const number: Item.Range = .{ .start = p.start, .end = p.end };
             for (items.items) |*it| {
                 if (it.replace == null) it.replace = number;
             }
         }
-    }
-    if (name == null and !options.snippets) {
+    };
+    if (name == null and !options.snippets and !options.call_snippets) {
         try rankExpected(items.items, expected);
         return .{ .items = items.items, .is_incomplete = incomplete };
     }
@@ -247,8 +249,8 @@ pub fn complete(r: *Resolver, file: FileId, offset: u32, options: Options) resol
         }
         try items.appendSlice(r.arena, extra.items);
     }
-    if (options.snippets) {
-        if (options.call_snippets) try addCallSnippets(r, file, text, root, offset, visible, pos, items.items, options.argument_placeholders);
+    if (options.call_snippets) try addCallSnippets(r, file, text, root, offset, visible, pos, items.items, options.argument_placeholders);
+    if (options.snippets and !visible.quoted) {
         if (pos) |p| try addKeywordSnippets(r, file, text, offset, visible, p, &items);
     }
     if (name) |n| try rank(r.arena, items.items, n.prefix, try expectedAt(r, file, offset, visible.at)) else try rankExpected(items.items, expected);
@@ -356,6 +358,9 @@ const Visible = struct {
     /// `.keyword_only`, reused by keyword and snippet completion without reparsing the member)
     pos: ?Position = null,
     syntax: SyntaxAt = .{},
+    /// Inside a quoted identifier (`@"..."`): suppresses keywords, primitives, and keyword
+    /// snippets while preserving `pos` for call-snippet position checks
+    quoted: bool = false,
     /// `.member` on a value: the access the postfix completions apply to (see `addPostfix`)
     postfix: ?Postfix = null,
 
@@ -2449,8 +2454,9 @@ fn quotedName(r: *Resolver, file: FileId, offset: u32, cursor_owner: *imports.Ow
             try std.fmt.allocPrint(r.arena, "@\"{s}\"", .{it.label});
     }
     visible.items = items;
-    // No keywords or snippets inside a quoted identifier
-    visible.pos = null;
+    // Suppress keywords, primitives, and keyword snippets inside a quoted identifier while keeping
+    // `pos` for call-snippet position checks
+    visible.quoted = true;
     visible.syntax = .{};
     // The expression at the cursor is the quoted name itself
     if (visible.at) |*a| a.rel = offset - a.node.offset;
@@ -3466,9 +3472,15 @@ fn addCallSnippets(r: *Resolver, file: FileId, text: []const u8, root: SyntaxNod
 /// keyword or a number, or, when completing in scope, not a name in an expression (a declaration
 /// name, a capture name, etc.)
 fn callWord(root: SyntaxNode, text: []const u8, offset: u32, ctx: Visible.Context) ?Item.Range {
-    if (offset > 0) if (root.tokenAtOffset(offset - 1)) |t| if (t.kind == .identifier) {
-        if (ctx == .scope and tokenParent(root, offset - 1) != .name_ref) return null;
-        return .{ .start = t.offset, .end = t.range().end };
+    if (offset > 0) if (root.tokenAtOffset(offset - 1)) |t| {
+        if (t.kind == .identifier) {
+            if (ctx == .scope and tokenParent(root, offset - 1) != .name_ref) return null;
+            return .{ .start = t.offset, .end = t.range().end };
+        }
+        if (t.kind == .invalid and std.mem.startsWith(u8, t.text, "@\"")) {
+            if (ctx == .scope and tokenParent(root, t.offset) != .name_ref) return null;
+            return .{ .start = t.offset, .end = offset };
+        }
     };
     if (offset > 0 and isIdentChar(text[offset - 1])) return null;
     return .{ .start = offset, .end = identEnd(text, offset) };

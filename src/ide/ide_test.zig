@@ -9018,7 +9018,7 @@ test "completion: function and builtin calls insert argument placeholders with s
         defer w.deinit();
         const text = try std.mem.concat(w.arena.allocator(), u8, &.{ call_snippet_decls, c[0], "\n" });
         const added = try w.add("/p/main.zig", text);
-        const got = try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .snippets = true });
+        const got = try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .call_snippets = true });
         testing.expectEqualStrings(c[2], got) catch |err| {
             std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
             return err;
@@ -9070,7 +9070,7 @@ test "completion: anytype parameters take a function name when another parameter
         defer w.deinit();
         const fixture = try snippetFixture(&w, try std.mem.concat(w.arena.allocator(), u8, &.{ decls, c[0] }), std_root);
         const cursor = fixture.cursor.?;
-        testing.expectEqualStrings(c[1], try snippetOf(&w, cursor.file, cursor.offset, "work", .{ .auto_import = false, .snippets = true })) catch |err| {
+        testing.expectEqualStrings(c[1], try snippetOf(&w, cursor.file, cursor.offset, "work", .{ .auto_import = false, .call_snippets = true })) catch |err| {
             std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
             return err;
         };
@@ -9179,7 +9179,7 @@ test "completion: anytype parameters that are called as functions take a functio
         try w.init();
         defer w.deinit();
         const added = try w.add("/p/main.zig", try std.mem.concat(w.arena.allocator(), u8, &.{ decls, c[0], "\n" }));
-        testing.expectEqualStrings(c[2], try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .snippets = true })) catch |err| {
+        testing.expectEqualStrings(c[2], try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .call_snippets = true })) catch |err| {
             std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
             return err;
         };
@@ -9221,7 +9221,7 @@ test "completion: the function argument of std.Thread.spawn takes a function nam
         )).file;
         const added = try w.add("/p/main.zig", try std.mem.concat(w.arena.allocator(), u8, &.{ decls, c[0], "\n" }));
         try w.setGraph(std_root, &.{}, &.{});
-        testing.expectEqualStrings(c[2], try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .snippets = true })) catch |err| {
+        testing.expectEqualStrings(c[2], try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .call_snippets = true })) catch |err| {
             std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
             return err;
         };
@@ -9253,6 +9253,90 @@ test "completion: without call snippets functions and builtins insert their name
     try testing.expectEqualStrings("if ($1) {$0}", try snippetOf(&w, added.file, added.cursor, "if", .{ .auto_import = false, .snippets = true, .call_snippets = false }));
 }
 
+test "completion: call snippets work without statement or postfix snippets" {
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "fn t() void {\n    ad<|>\n}", "add", "add(${1:a}, ${2:b})" },
+        .{ "fn t(s: S) void {\n    s.ge<|>\n}", "get", "get(${1:index}, ${2:T}, ${3:value})" },
+        .{ "fn t(s: *S) void {\n    s.<|>\n}", "reset", "reset()" },
+        .{ "fn t() void {\n    _ = @a<|>s;\n}", "@as", "@as(${1:T}, ${2:expression})" },
+    };
+    for (cases, 0..) |c, i| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const text = try std.mem.concat(w.arena.allocator(), u8, &.{ call_snippet_decls, c[0], "\n" });
+        const added = try w.add("/p/main.zig", text);
+        testing.expectEqualStrings(c[2], try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .snippets = false, .call_snippets = true })) catch |err| {
+            std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
+            return err;
+        };
+    }
+    // Statement and postfix snippets are not offered when `snippets` is off
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const added = try w.add("/p/main.zig", "fn f() !u8 {\n    return 1;\n}\nfn t() !void {\n    <|>\n}\n");
+    try testing.expectEqualStrings("missing", try snippetOf(&w, added.file, added.cursor, "if", .{ .auto_import = false, .snippets = false, .call_snippets = true }));
+    const pf = try w.add("/p/main.zig", "fn f() !u8 {\n    return 1;\n}\nfn t() !void {\n    _ = f().<|>\n}\n");
+    var ctx = w.db.beginRead(w.arena.allocator());
+    defer ctx.end();
+    var r = resolver(&w, &ctx);
+    for ((try completion.complete(&r, pf.file, pf.cursor, .{ .auto_import = false, .snippets = false, .call_snippets = true })).items) |it| {
+        try testing.expect(it.kind != .postfix);
+    }
+}
+
+test "completion: call snippets work on quoted identifiers without keyword snippets" {
+    const cases = [_]struct { []const u8, []const u8, []const u8, []const u8 }{
+        // Member calls (unfinished and closed)
+        .{ "fn t(s: *S) void {\n    s.@\"res<|>\n}", "reset", "reset()", "@\"res" },
+        .{ "fn t(s: S) void {\n    s.@\"ge<|>\n}", "get", "get(${1:index}, ${2:T}, ${3:value})", "@\"ge" },
+        .{ "fn t(s: *S) void {\n    s.@\"res<|>\"\n}", "reset", "reset()", "@\"res\"" },
+        // Scope references (closed and unfinished)
+        .{ "fn t() void {\n    @\"ad<|>d\"\n}", "add", "add(${1:a}, ${2:b})", "@\"add\"" },
+        .{ "fn t() void {\n    @\"ad<|>\n}", "add", "add(${1:a}, ${2:b})", "@\"ad" },
+        // Negative cases: function value expected, call parens already follow, declaration name
+        .{ "fn t() void {\n    _ = &@\"ad<|>d\";\n}", "add", "-", "@\"add\"" },
+        .{ "fn t() void {\n    _ = @\"ad<|>d\"();\n}", "add", "-", "@\"add\"" },
+        .{ "test @\"ad<|>d\" {}", "add", "missing", "" },
+    };
+    for (cases, 0..) |c, i| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const text = try std.mem.concat(w.arena.allocator(), u8, &.{ call_snippet_decls, c[0], "\n" });
+        const added = try w.add("/p/main.zig", text);
+        const got = try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .snippets = false, .call_snippets = true });
+        testing.expectEqualStrings(c[2], got) catch |err| {
+            std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
+            return err;
+        };
+        if (c[3].len != 0) {
+            var ctx = w.db.beginRead(w.arena.allocator());
+            defer ctx.end();
+            var r = resolver(&w, &ctx);
+            const source = (try r.ctx.get(database.syntax.SourceText, added.file)).text;
+            const items = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = false, .call_snippets = true })).items;
+            const item = for (items) |it| {
+                if (it.kind != .keyword and std.mem.eql(u8, it.label, c[1])) break it;
+            } else return error.MissingItem;
+            try testing.expectEqualStrings(c[3], source[item.replace.?.start..item.replace.?.end]);
+        }
+    }
+    // Even with `snippets` on, quoted identifiers offer no keywords or statement snippets
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const added = try w.add("/p/main.zig", "fn t() void {\n    @\"if<|>\"\n}\n");
+    try testing.expectEqualStrings("missing", try snippetOf(&w, added.file, added.cursor, "if", .{ .auto_import = false, .snippets = true, .call_snippets = true }));
+    var ctx = w.db.beginRead(w.arena.allocator());
+    defer ctx.end();
+    var r = resolver(&w, &ctx);
+    for ((try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = true, .call_snippets = true })).items) |it| {
+        try testing.expect(it.kind != .keyword and it.kind != .snippet);
+    }
+}
+
 test "completion: call snippets without argument placeholders, and nothing changes without snippets" {
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "fn t() void {\n    ad<|>\n}", "add", "add($1)" },
@@ -9268,7 +9352,7 @@ test "completion: call snippets without argument placeholders, and nothing chang
         defer w.deinit();
         const text = try std.mem.concat(w.arena.allocator(), u8, &.{ call_snippet_decls, c[0], "\n" });
         const added = try w.add("/p/main.zig", text);
-        const got = try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .snippets = true, .argument_placeholders = false });
+        const got = try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .call_snippets = true, .argument_placeholders = false });
         testing.expectEqualStrings(c[2], got) catch |err| {
             std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
             return err;
@@ -9279,7 +9363,7 @@ test "completion: call snippets without argument placeholders, and nothing chang
         defer ctx.end();
         var r = resolver(&w, &ctx);
         const plain = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false })).items;
-        const with = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = true })).items;
+        const with = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = true, .call_snippets = true })).items;
         var expected: std.ArrayList(completion.Item) = .empty;
         for (plain) |p| {
             const replaced = p.kind == .keyword and for (with) |s| {
@@ -9316,7 +9400,7 @@ test "completion: auto-import candidates for functions insert a call along with 
     var ctx = w.db.beginRead(w.arena.allocator());
     defer ctx.end();
     var r = resolver(&w, &ctx);
-    const result = try completion.complete(&r, cursor.file, cursor.offset, .{ .snippets = true });
+    const result = try completion.complete(&r, cursor.file, cursor.offset, .{ .call_snippets = true });
     const candidate = for (result.items) |item| {
         if (item.import_edit != null and std.mem.endsWith(u8, item.label, "helper")) break item;
     } else return error.MissingAutoImport;
@@ -9341,7 +9425,7 @@ test "completion: call snippets follow edits to the called function" {
     };
     for (steps) |step| {
         _ = try w.add("/p/b.zig", step[0]);
-        try testing.expectEqualStrings(step[1], try snippetOf(&w, main.file, main.cursor, "add", .{ .auto_import = false, .snippets = true }));
+        try testing.expectEqualStrings(step[1], try snippetOf(&w, main.file, main.cursor, "add", .{ .auto_import = false, .call_snippets = true }));
     }
 }
 
@@ -9901,7 +9985,7 @@ test "completion: no snippets outside zig source files" {
     var ctx = w.db.beginRead(w.arena.allocator());
     defer ctx.end();
     var r = resolver(&w, &ctx);
-    for ((try completion.complete(&r, added.file, added.cursor, .{ .snippets = true })).items) |it| {
+    for ((try completion.complete(&r, added.file, added.cursor, .{ .snippets = true, .call_snippets = true })).items) |it| {
         try testing.expect(it.snippet == null and it.kind != .snippet);
     }
 }
@@ -9956,7 +10040,7 @@ test "completion: no names in scope at declaration, capture, label, error-set, a
         var ctx = w.db.beginRead(w.arena.allocator());
         defer ctx.end();
         var r = resolver(&w, &ctx);
-        const result = try completion.complete(&r, added.file, added.cursor, .{ .snippets = true });
+        const result = try completion.complete(&r, added.file, added.cursor, .{ .snippets = true, .call_snippets = true });
         testing.expectEqual(@as(usize, 0), result.items.len) catch |err| {
             std.debug.print("empty case {d}: `{s}` (got {d} items, first `{s}`)\n", .{ i, case, result.items.len, result.items[0].label });
             return err;
@@ -9984,7 +10068,7 @@ test "completion: no names in scope at declaration, capture, label, error-set, a
         var ctx = w.db.beginRead(w.arena.allocator());
         defer ctx.end();
         var r = resolver(&w, &ctx);
-        const result = try completion.complete(&r, added.file, added.cursor, .{ .snippets = true });
+        const result = try completion.complete(&r, added.file, added.cursor, .{ .snippets = true, .call_snippets = true });
         try testing.expect(result.items.len > 0);
         try testing.expect(!result.is_incomplete);
         for (result.items) |it| {

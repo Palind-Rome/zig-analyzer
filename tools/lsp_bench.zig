@@ -151,7 +151,7 @@ const Client = struct {
                 .workspace = .{ .configuration = true },
                 .window = .{ .workDoneProgress = true },
                 // Like common editors, completion uses snippets (turn them off with
-                // `BENCH_CONFIG='{"completion":{"snippets":false}}'`)
+                // `BENCH_CONFIG='{"completion":{"snippets":false,"call_snippets":false}}'`)
                 .textDocument = .{ .completion = .{ .completionItem = .{ .snippetSupport = true } } },
             },
         });

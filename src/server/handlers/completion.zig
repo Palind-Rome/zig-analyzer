@@ -73,7 +73,7 @@ pub fn completion(server: *Server, r: *Resolver, arena: Allocator, params: types
         .max_auto_imports = if (max_auto_imports == 0) std.math.maxInt(usize) else max_auto_imports,
         .imports = import_options,
         .snippets = server.caps.snippet_support and snippets,
-        .call_snippets = call_snippets,
+        .call_snippets = server.caps.snippet_support and call_snippets,
         .argument_placeholders = placeholders,
         .paths_only = path_trigger,
         .labels_only = label_trigger,

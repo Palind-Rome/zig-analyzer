@@ -136,12 +136,12 @@ completion_auto_import: bool = true,
 /// auto-import candidates) offered by one completion in total (the best-ranked ones are kept; the
 /// client gets the rest by requesting again as the user types); 0 means no limit
 completion_max_auto_imports: u32 = 128,
-/// When the client supports snippets: function completions insert calls (not when parentheses
-/// already follow the cursor), and common snippets are offered where statements and declarations
-/// start
+/// When the client supports snippets: common snippets are offered where statements and declarations
+/// start, and postfix `.try` / `.catch` snippets are offered on error unions
 completion_snippets: bool = true,
-/// With snippets, functions and builtins complete as calls; when off, as their name alone, and
-/// signature help shows the parameters once `(` is typed
+/// When the client supports snippets: functions and builtins complete as calls (not when
+/// parentheses already follow the cursor or a function value is expected); when off, as their name
+/// alone, and signature help shows the parameters once `(` is typed
 completion_call_snippets: bool = true,
 /// Call snippets insert a placeholder for each argument; when off, only the parentheses
 completion_argument_placeholders: bool = true,
