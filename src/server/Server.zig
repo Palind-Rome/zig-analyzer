@@ -812,6 +812,7 @@ const request_handlers = .{
     .{ "textDocument/documentHighlight", Mode.semantic, requests.references.documentHighlight },
     .{ "textDocument/prepareRename", Mode.semantic, requests.rename.prepareRename },
     .{ "textDocument/rename", Mode.semantic, requests.rename.rename },
+    .{ "workspace/willRenameFiles", Mode.semantic, requests.rename.willRenameFiles },
     .{ "workspace/symbol", Mode.semantic, requests.references.workspaceSymbol },
     .{ "textDocument/codeAction", Mode.semantic, requests.code_actions.codeAction },
     .{ "codeAction/resolve", Mode.semantic, requests.code_actions.codeActionResolve },
@@ -1480,7 +1481,12 @@ fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams)
             .renameProvider = if (server.caps.prepare_rename) .{ .RenameOptions = .{ .prepareProvider = true } } else .{ .boolean = true },
             .workspaceSymbolProvider = .{ .boolean = true },
             .executeCommandProvider = .{ .commands = if (server.caps.apply_edit) &.{ fetch_hash_command, fetch_dependencies_command } else &.{fetch_dependencies_command} },
-            .workspace = .{ .workspaceFolders = .{ .supported = true, .changeNotifications = .{ .boolean = true } } },
+            .workspace = .{
+                .workspaceFolders = .{ .supported = true, .changeNotifications = .{ .boolean = true } },
+                .fileOperations = if (server.caps.will_rename_files) .{ .willRename = .{ .filters = &.{
+                    .{ .scheme = "file", .pattern = .{ .glob = "**/*.{zig,zon}", .matches = .file } },
+                } } } else null,
+            },
             // Every action is a `CodeAction` literal: most carry an edit, and the dependency hash
             // action carries a command
             .codeActionProvider = if (server.caps.code_action_literals) .{ .CodeActionOptions = .{
@@ -1699,9 +1705,17 @@ pub fn subProjectState(server: *Server, dir: []const u8) SubProjectState {
     return .failed;
 }
 
-/// Why the references of a declaration named `name` in sub-projects (see `sub_projects`) cannot all
-/// be found now, or null. A sub-project matters when one of its files in the search scope mentions
-/// the name: its files resolve their imports by name (`@import("lib")`) only once its project has
+/// What a request needs the projects of sub-projects for (see `subProjectGap`)
+pub const SubProjectUse = union(enum) {
+    /// The references of a declaration with this name
+    name: []const u8,
+    /// Whether the `@import` and `@embedFile` strings in these files name modules
+    imports: []const Vfs.FileId,
+};
+
+/// Why what `what` asks about sub-projects (see `sub_projects`) is not known now, or null. For the
+/// references of a name, a sub-project matters when one of its files in the search scope mentions
+/// the name, and for imports when it has one of the files: its files resolve their imports by name (`@import("lib")`) only once its project has
 /// loaded, and until then they are not known to reach the declaration. With `build.sub_projects`
 /// on, the first time such sub-projects are not loaded, they are recorded in
 /// `handler_sub_projects` and `error.SubProjectsPending` is returned: the request starts their
@@ -1709,7 +1723,7 @@ pub fn subProjectState(server: *Server, dir: []const u8) SubProjectState {
 /// still not loaded then (its project failed to load or could not be started, or the wait was cut
 /// short), or not loaded with the setting off, leaves its uses out: `find` goes on without them,
 /// and `edit` fails with the reason.
-pub fn subProjectGap(server: *Server, r: *Resolver, name: []const u8, use: ScopeUse) !?[]const u8 {
+pub fn subProjectGap(server: *Server, r: *Resolver, what: SubProjectUse, use: ScopeUse) !?[]const u8 {
     if (!config_sync.buildFlags(server).build) return null;
     const dirs = blk: {
         server.roots_mutex.lockUncancelable(server.io);
@@ -1724,8 +1738,15 @@ pub fn subProjectGap(server: *Server, r: *Resolver, name: []const u8, use: Scope
     for (dirs) |dir| {
         const state = server.subProjectState(dir);
         if (state == .loaded) continue;
-        if (scope == null) scope = try server.searchScope(r);
-        if (!try server.mentionedUnder(r, scope.?, dir, name)) continue;
+        switch (what) {
+            .name => |name| {
+                if (scope == null) scope = try server.searchScope(r);
+                if (!try server.mentionedUnder(r, scope.?, dir, name)) continue;
+            },
+            .imports => |files| for (files) |f| {
+                if (server.vfs.isUnder(server.vfs.path(f), dir)) break;
+            } else continue,
+        }
         try missing.append(r.arena, .{ .dir = dir, .state = state });
     }
     if (missing.items.len == 0) return null;
@@ -1743,7 +1764,10 @@ pub fn subProjectGap(server: *Server, r: *Resolver, name: []const u8, use: Scope
         .failed => "its project failed to load",
         .unloaded => "its project could not be started",
     };
-    return try std.fmt.allocPrint(r.arena, "files of the sub-project at {s} mention it, but {s}, so its uses there are not known", .{ m.dir, why });
+    return switch (what) {
+        .name => try std.fmt.allocPrint(r.arena, "files of the sub-project at {s} mention it, but {s}, so its uses there are not known", .{ m.dir, why }),
+        .imports => try std.fmt.allocPrint(r.arena, "files of the sub-project at {s} may import them, but {s}, so which of its imports name modules is not known", .{ m.dir, why }),
+    };
 }
 
 /// Whether a file of `scope` under directory `dir` has an identifier `name`: the same filter that
@@ -2148,6 +2172,7 @@ test {
     _ = @import("compiler_e2e_test.zig");
     _ = @import("names_e2e_test.zig");
     _ = @import("refs_e2e_test.zig");
+    _ = @import("file_rename_e2e_test.zig");
     _ = @import("naming_e2e_test.zig");
     _ = @import("hints_e2e_test.zig");
     _ = @import("remove_param_e2e_test.zig");

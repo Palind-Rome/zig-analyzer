@@ -34,6 +34,24 @@ Rename and naming fixes return only a reason and location, with no edit, when:
 - the new name conflicts (a member of the same container, shadowing, a newly ambiguous reference, or any new AstGen error in the declaration's file);
 - a container member's name appears as a string literal in a file that can access it (`@field`, `@hasDecl`, serialization keys). Test names (`test "name" {}`) do not count: they only describe the test.
 
+## Renaming and moving files
+
+When the client sends `workspace/willRenameFiles` (`workspace.fileOperations.willRename`), renaming or moving `.zig` and `.zon` files returns the edits that keep the paths to and in them valid. The client applies them before it moves the files; it may leave the edited files unsaved, as VS Code does, and a build sees the new paths only once they are saved. Only clients with the capability are told about it (`**/*.{zig,zon}`, files only); a renamed directory is not handled.
+
+- **`@import` and `@embedFile`**: a string is compared by the file it resolves to, in every file of the search scope that a rename may edit. In a file that moves to another directory, its own relative paths are rewritten too. Files renamed together are resolved together, so paths between them change only when needed. A new path that is also the name of a module the file can import is written with `./`, since the compiler looks for a module first.
+- **Build scripts**: in a `build.zig` and the files it imports by relative path, the path arguments of the `std.Build` functions `path`, `pathList`, `installFile`, `installBinFile`, and `installLibFile` are relative to the build root. The called function is confirmed by inference, so `path` of a dependency or a `LazyPath` is left alone. The build root moves with `build.zig`: when it moves to another directory, the paths to existing files and directories in it and in the scripts it imports are rewritten. A script shared by several `build.zig` files is edited only when the same text is right for each build root under which the path names something before or after the move.
+- **`.paths` of `build.zig.zon`**: an element that names a moved file is rewritten relative to the build root, also when an import site gives the manifest a result type. Elements that name a directory, and all other strings of the manifest, stay. An element whose file leaves the build root stays too, since a package cannot include it. A manifest that is moved itself is not changed: its paths cannot leave the directory it moves to.
+- **Left alone**: names of modules (`std`, `root`, `builtin`, imports by name, also when the name ends in `.zig`), paths that are not a single string literal, absolute paths, and paths in a moved file that name no existing file (such a string may name a module of a project that is not loaded).
+
+Limits:
+
+- Renaming a symbolic link to a file does not update the paths that name the link. The file it points to stays in place, and so do the paths to it.
+- A file moved out of a directory listed in `.paths` to one that is not listed is no longer in the package: no element is added for it.
+- A file moved outside the root directory of its module gets correct paths, but the compiler still rejects an `@import` or `@embedFile` that leaves that directory.
+- Renaming files other than `.zig` and `.zon` does not update the `@embedFile` strings that name them.
+
+A request with nothing to edit is answered with null. While the search scope is incomplete (see "Search scope"), the request fails with the reason instead of returning partial edits; whether the rename then goes on is up to the client. It also fails when an edited `@import` or `@embedFile` is in a sub-project whose project is not loaded and cannot be loaded, as the string may name a module there.
+
 ## Labels and error names
 
 - A label is visible only inside the expression it labels; AstGen confirms the renamed file.

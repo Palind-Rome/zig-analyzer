@@ -28,7 +28,7 @@ pub fn scopeIncompleteFor(server: *Server, r: *Resolver, symbol: za.ide_db.searc
     if (try ownFileOnly(r, symbol)) return null;
     if (try server.scopeIncomplete()) |reason| return reason;
     const name = try za.ide_db.search.symbolName(r, symbol) orelse return null;
-    return server.subProjectGap(r, name, use);
+    return server.subProjectGap(r, .{ .name = name }, use);
 }
 
 /// Whether only the file of `symbol` can refer to it: local names, labels, and declarations without

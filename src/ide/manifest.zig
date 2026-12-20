@@ -211,6 +211,12 @@ pub fn fieldDoc(r: *Resolver, file: FileId, tok: SyntaxToken) resolve.Error!?[]c
 pub fn pathKind(r: *Resolver, file: FileId, tok: SyntaxToken) resolve.Error!?PathKind {
     const string = tok.kind == .string_literal or (tok.kind == .invalid and std.mem.startsWith(u8, tok.text, "\""));
     if (!string or !try active(r, file)) return null;
+    return pathKindAt(r, file, tok);
+}
+
+/// The kind of path at the position of `tok` in a `build.zig.zon`, also when an import site gives
+/// the file a result type (see `active`): the package manager reads the paths either way
+pub fn pathKindAt(r: *Resolver, file: FileId, tok: SyntaxToken) resolve.Error!?PathKind {
     const slots = try tokenSlots(r, file, tok) orelse return null;
     if (slots.len == 2 and slotIs(slots[0], "paths") and slots[1] == null) return .included;
     if (slots.len == 3 and slotIs(slots[0], "dependencies") and slots[1] != null and slotIs(slots[2], "path")) return .dependency;

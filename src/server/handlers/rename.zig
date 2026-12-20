@@ -1,5 +1,5 @@
-//! Rename requests: `textDocument/prepareRename` and `textDocument/rename`, and the checked
-//! rename edits that code actions reuse.
+//! Rename requests: `textDocument/prepareRename`, `textDocument/rename`, and
+//! `workspace/willRenameFiles`, and the checked rename edits that code actions reuse.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -88,6 +88,65 @@ pub fn rename(server: *Server, r: *Resolver, arena: Allocator, params: types.Ren
         .failed => |reason| return .{ .failed = reason },
     };
     return .{ .ok = try renameEdit(server, r, arena, checked.refs, checked.text, null) };
+}
+
+/// The edits that keep `@import` and `@embedFile` strings and the paths in build scripts valid
+/// when the client renames or moves source files (see `ide.file_rename`); null when there are
+/// none. The client applies them before it moves the files. Only files that a rename may edit are
+/// changed (see `editable`). Fails when an edited import is in a sub-project that is not loaded:
+/// the string may name a module there (see `Server.subProjectGap`).
+pub fn willRenameFiles(server: *Server, r: *Resolver, arena: Allocator, params: types.RenameFilesParams) HandlerError!Outcome(types.ResultType("workspace/willRenameFiles")) {
+    var moves: ide.file_rename.Moves = .empty;
+    // Files also known by the path the client uses, under which they are edited
+    var duplicates: std.AutoArrayHashMapUnmanaged(Vfs.FileId, void) = .empty;
+    for (params.files) |f| {
+        const old = try filePath(arena, f.oldUri) orelse continue;
+        const new = try filePath(arena, f.newUri) orelse continue;
+        if (!ide.file_rename.isSource(old) or std.mem.eql(u8, old, new)) continue;
+        // The file a link points to stays in place, while the link's path may be an alias of it
+        if (isLink(server, old)) continue;
+        const real = try realFile(server, arena, old);
+        const file = try server.vfs.lookup(old) orelse real orelse try server.vfs.intern(old);
+        try moves.put(arena, file, try ide.file_rename.newPath(arena, server.vfs.path(file), old, new));
+        if (real) |id| if (id != file) {
+            try moves.put(arena, id, try ide.file_rename.newPath(arena, server.vfs.path(id), old, new));
+            try duplicates.put(arena, id, {});
+        };
+    }
+    if (moves.count() == 0) return .{ .ok = null };
+    if (try server.scopeIncomplete()) |reason| return .{ .failed = try std.fmt.allocPrint(arena, "cannot update the paths to the renamed files: {s}", .{reason}) };
+    var scope: std.AutoArrayHashMapUnmanaged(Vfs.FileId, void) = .empty;
+    for (try server.searchScope(r)) |f| try scope.put(arena, f, {});
+    for (moves.keys()) |f| try scope.put(arena, f, {});
+    const rules = try server.originRules(arena);
+    var files: std.ArrayList(Vfs.FileId) = .empty;
+    for (scope.keys()) |f| if (!duplicates.contains(f) and editable(server, rules, f)) try files.append(arena, f);
+    const edits = try ide.file_rename.edits(r, files.items, &moves);
+    if (edits.files.len == 0) return .{ .ok = null };
+    if (try server.subProjectGap(r, .{ .imports = edits.imports }, .edit)) |reason| return .{ .failed = try std.fmt.allocPrint(arena, "cannot update the paths to the renamed files: {s}", .{reason}) };
+    return .{ .ok = try workspaceEdit(server, r, arena, edits.files, null) };
+}
+
+/// The known file at `path` with the symbolic links in its directory resolved: the workspace walk
+/// knows files by such paths
+fn realFile(server: *Server, arena: Allocator, path: []const u8) Allocator.Error!?Vfs.FileId {
+    const dir = try Vfs.realPath(server.io, arena, std.fs.path.dirname(path) orelse return null) orelse return null;
+    return server.vfs.lookup(try std.fs.path.join(arena, &.{ dir, std.fs.path.basename(path) }));
+}
+
+/// The normalized path of a `file` URI; null for other URIs
+fn filePath(arena: Allocator, file_uri: []const u8) Allocator.Error!?[]const u8 {
+    const path = za.base.uri.toPath(arena, file_uri) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedScheme, error.InvalidUri => return null,
+    };
+    return Vfs.normalize(.native, arena, path);
+}
+
+/// Whether `path` itself is a symbolic link, not only a directory in it
+fn isLink(server: *Server, path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(server.io, path, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .sym_link;
 }
 
 const CheckedRename = struct {
