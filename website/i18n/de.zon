@@ -158,7 +158,7 @@
     \\<code>M-x zig-analyzer-status</code>, <code>zig-analyzer-file-status</code>, <code>zig-analyzer-syntax-tree</code>, <code>zig-analyzer-module-graph</code>, <code>zig-analyzer-reload-workspace</code>, <code>zig-analyzer-restart</code> und <code>zig-analyzer-show-log</code>. <a href="https://github.com/jinzhongjia/zig-analyzer.el">Paket-Repository →</a>
     ,
 
-    .@"config.winc.p1" = "Winc 0.3.798+ mit eingeschaltetem Modul „Language Servers“. Wähle <strong>Settings &gt; Plugins &gt; Add Plugin &gt; Install from Git URL</strong> und gib ein:",
+    .@"config.winc.p1" = "Winc 0.3.798+ mit eingeschaltetem Modul „Language Servers“. Wähle <strong>Settings &gt; Plugins &gt; Browse</strong>, suche nach <code>zig-analyzer</code> und installiere das Plugin. Oder wähle <strong>Settings &gt; Plugins &gt; Add Plugin &gt; Install from Git URL</strong> und gib ein:",
     .@"config.winc.p2" = "Das Plugin startet <code>zig-analyzer</code> aus dem <code>PATH</code>. Fehlt es, bietet die Plugin-Seite unter macOS und Linux <strong>Install</strong> an, was <code>brew install jinzhongjia/tap/zig-analyzer</code> ausführt. Unter Windows oder ohne Homebrew installiere den Server vorher auf anderem Weg.",
     .@"config.winc.p3" = "Serveroptionen stehen unter <code>lsp.servers</code> in Wincs <code>config.json</code>, mit dem Programmnamen als Schlüssel; behalte den inneren Schlüssel <code>zig-analyzer</code> bei. Änderungen werden an den laufenden Server gesendet.",
     .@"config.winc.p4" =

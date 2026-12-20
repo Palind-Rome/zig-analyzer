@@ -304,8 +304,9 @@ the Zig mode in **Tools → Highlighting → Sources → Zig**.
 The [plugin](https://github.com/jinzhongjia/zig-analyzer.winc), developed in
 [`editors/winc`](../editors/winc/plugins/zig-analyzer/README.md), starts the server for Zig and ZON
 files; it needs Winc 0.3.798 or later with the Language Servers module on. Winc has no built-in Zig
-server, so nothing else needs to be turned off. Install it with **Settings > Plugins > Add Plugin >
-Install from Git URL** and `https://github.com/jinzhongjia/zig-analyzer.winc`.
+server, so nothing else needs to be turned off. Install it from Winc's plugin marketplace: choose
+**Settings > Plugins > Browse** and search for `zig-analyzer`. Or choose **Settings > Plugins > Add
+Plugin > Install from Git URL** and enter `https://github.com/jinzhongjia/zig-analyzer.winc`.
 
 Settings go under `lsp.servers` in Winc's `config.json`, keyed by the program name. `settings` is
 the `workspace/configuration` answer, so it keeps the `zig-analyzer` wrapper:
@@ -326,7 +327,8 @@ the `workspace/configuration` answer, so it keeps the `zig-analyzer` wrapper:
 
 `initializationOptions` under the same key is sent at start. Winc gives a plugin's server the
 opened folder (or the repository root) as its workspace and has no Zig root markers, so open the
-directory with `build.zig`; a project in a subfolder is not loaded from the repository root.
+directory with `build.zig`; a project in a subfolder is not loaded from the repository root. Plugins
+cannot send custom requests, so the server's status and debug views are unavailable.
 
 ## JetBrains IDEs (LSP4IJ)
 

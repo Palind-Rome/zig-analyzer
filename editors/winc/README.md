@@ -9,7 +9,8 @@ The repository `jinzhongjia/zig-analyzer.winc` is a read-only mirror of
 [`editors/winc`](https://github.com/jinzhongjia/zig-analyzer/tree/main/editors/winc) in the
 zig-analyzer repository, where the plugin is developed: report issues and send pull requests there.
 
-To install it, choose **Settings > Plugins > Add Plugin > Install from Git URL** and enter
+To install it from Winc's plugin marketplace, choose **Settings > Plugins > Browse** and search for
+`zig-analyzer`. Or choose **Settings > Plugins > Add Plugin > Install from Git URL** and enter
 `https://github.com/jinzhongjia/zig-analyzer.winc`.
 
 To try a local checkout, choose **Settings > Plugins > Add Plugin > Load Development Plugin** and
