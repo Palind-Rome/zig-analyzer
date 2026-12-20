@@ -8,6 +8,7 @@ const za = @import("../zig_analyzer.zig");
 const fixture = za.project.fixture;
 const Harness = @import("test_harness.zig").Harness;
 const project_set = @import("project_set.zig");
+const Workspace = @import("Workspace.zig");
 
 const Empty = struct {};
 
@@ -370,6 +371,68 @@ test "health: a failed restart that keeps the old instance still reports why" {
     try testing.expectEqualStrings("ok", result.object.get("level").?.string);
     try testing.expectEqualStrings("loaded", projectState(try projectFor(&h, result, project.root)));
     try testing.expectEqual(0, result.object.get("problems").?.array.items.len);
+    try shutdown(&h);
+}
+
+/// The pending replacement of the only project, once its restart has attached it
+fn waitSuccessor(h: *Harness) !*Workspace {
+    for (0..100) |_| {
+        h.server.workspaces_mutex.lockUncancelable(testing.io);
+        const successor = if (h.server.workspaces.items.len == 0) null else h.server.workspaces.items[0].successor;
+        if (successor) |s| s.acquire();
+        h.server.workspaces_mutex.unlock(testing.io);
+        if (successor) |s| return s;
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    return error.Timeout;
+}
+
+test "health: a failed overlapping restart reports the start failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The missing zig executable is expected
+    const prev_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = prev_level;
+    var project = try fixture.Project.create(&fixture.basic);
+    defer project.deinit();
+    var h: Harness = undefined;
+    try h.start();
+    defer h.finish();
+    const a = h.arena.allocator();
+    const zig = project.env.zig_exe;
+    const zigw = try project.path(a, "zigw");
+    const script = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\case "$1" in
+        \\env) "{s}" env | sed 's|\.zig_exe = "[^"]*"|.zig_exe = "{s}"|' ;;
+        \\build) if [ -e "{s}/hang" ]; then exec sleep 600; fi; exec "{s}" "$@" ;;
+        \\*) exec "{s}" "$@" ;;
+        \\esac
+        \\
+    , .{ zig, zigw, project.root, zig, zig });
+    try project.tmp.dir.writeFile(testing.io, .{ .sub_path = "zigw", .data = script, .flags = .{ .permissions = .executable_file } });
+    try initializeWith(&h, project.root, try settingsValue(&h, .{ .zig = .{ .path = zigw } }));
+    try waitIdle(&h);
+    try testing.expectEqualStrings("ok", (try health(&h)).object.get("level").?.string);
+
+    // The first restart stays pending in its configure phase
+    try project.tmp.dir.writeFile(testing.io, .{ .sub_path = "hang", .data = "" });
+    const build_uri = try za.base.uri.fromPath(a, try project.path(a, "build.zig"));
+    try h.notify("textDocument/didSave", .{ .textDocument = .{ .uri = build_uri } });
+    const pending = try waitSuccessor(&h);
+    defer pending.release();
+
+    // The second restart cannot even start the build system. Its failure belongs to the pending
+    // instance it replaces, not to the visible instance passed by the save handler.
+    try project.tmp.dir.deleteFile(testing.io, "zigw");
+    try h.notify("textDocument/didSave", .{ .textDocument = .{ .uri = build_uri } });
+    try waitIdle(&h);
+    const result = try health(&h);
+    try testing.expectEqualStrings("error", result.object.get("level").?.string);
+    const p = try projectFor(&h, result, project.root);
+    try testing.expectEqualStrings("failed", projectState(p));
+    try testing.expect(std.mem.indexOf(u8, p.object.get("reason").?.string, "cannot start the build system") != null);
+    try testing.expect(findProblem(result, "error", "project") != null);
     try shutdown(&h);
 }
 

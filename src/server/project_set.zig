@@ -619,7 +619,7 @@ pub fn startWorkspace(server: *Server, root: []const u8) void {
         for (server.workspaces.items) |w| if (server.vfs.samePath(w.root, root)) return;
     }
     const ws = Workspace.start(server, root, 0) catch |err| {
-        log.err("{s}: failed to start build system protocol: {t}", .{ root, err });
+        log.warn("{s}: failed to start build system protocol: {t}", .{ root, err });
         reportStartFailure(server, root, err, null);
         return;
     };
@@ -674,10 +674,10 @@ fn startsProject(server: *Server, root: []const u8) bool {
     return false;
 }
 
-/// Whether directory `root` is a project that can be started: a workspace root with a
-/// `build.zig`, or an eligible sub-project while `build.sub_projects` is on
+/// Whether directory `root` is a project that can currently be started: build system integration
+/// is enabled, and `root` is a workspace root with a `build.zig` or an eligible sub-project
 pub fn isProjectActive(server: *Server, root: []const u8) bool {
-    return startsProject(server, root);
+    return config_sync.buildFlags(server).build and startsProject(server, root);
 }
 
 /// The innermost sub-project (see `sub_projects`) whose directory contains `path`, with
@@ -742,7 +742,31 @@ pub fn stopStrayProjects(server: *Server) bool {
         removeProject(server, ws.root);
         stopped = true;
     };
+    clearInactiveStartFailures(server);
     return stopped;
+}
+
+/// Clears start failures whose project can no longer be started. They can belong to a sub-project
+/// that never got a `Workspace` instance, so no instance removal clears them.
+fn clearInactiveStartFailures(server: *Server) void {
+    var arena_state: std.heap.ArenaAllocator = .init(server.gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var changed = false;
+    {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        // `project_failed` entries change only under `workspaces_mutex`: the snapshot cannot be
+        // stale while the inactive ones are removed here
+        const recorded = server.health.snapshot(server.io, a) catch return;
+        for (recorded.problems) |p| {
+            if (p.kind != .project_failed) continue;
+            const root = p.root orelse continue;
+            if (startsProject(server, root)) continue;
+            changed = health.clearQuiet(server, .project_failed, root) or changed;
+        }
+    }
+    if (changed) health.changed(server);
 }
 
 /// Finds the sub-projects (see `sub_projects`) among the build.zig files of a scan (`files`, the
@@ -982,8 +1006,9 @@ pub fn clearProjectProblem(server: *Server, ws: *Workspace, kind: health.Kind) v
     if (changed) health.changed(server);
 }
 
-/// Reports that the build system of `root` could not be started. `owner` is the instance being
-/// started or replaced; null when no instance exists yet. Skips roots that were removed meanwhile.
+/// Reports that the build system of `root` could not be started. `owner` is the instance whose
+/// replacement is being started; null when no instance exists yet. Skips roots that were removed
+/// meanwhile.
 fn reportStartFailure(server: *Server, root: []const u8, err: anyerror, owner: ?*Workspace) void {
     var buf: [1024]u8 = undefined;
     const message = std.fmt.bufPrint(&buf, "cannot start the build system of {s} ({t}): compiler diagnostics are unavailable", .{ root, err }) catch
@@ -992,7 +1017,7 @@ fn reportStartFailure(server: *Server, root: []const u8, err: anyerror, owner: ?
     {
         server.workspaces_mutex.lockUncancelable(server.io);
         defer server.workspaces_mutex.unlock(server.io);
-        if (server.shutting_down) return;
+        if (server.shutting_down or !config_sync.buildFlags(server).build) return;
         if (owner) |ws| {
             if (!isCurrentLocked(server, ws)) return;
         } else {
@@ -1025,18 +1050,24 @@ pub fn restartWorkspace(server: *Server, ws: *Workspace, crash_restarts: u8) voi
         indexing.requestAutoImportIndex(server);
     };
     ws.stop();
-    {
+    const owner = blk: {
         server.workspaces_mutex.lockUncancelable(server.io);
         defer server.workspaces_mutex.unlock(server.io);
         // The project has been removed
         const visible = visibleFor(server, ws.root) orelse return;
         visible.stop();
         if (visible.successor) |pending| pending.stop();
-    }
+        // The instance the restart replaces: a failure to start its replacement belongs to it.
+        // Keep it alive until the outcome is known; it can be removed from the list meanwhile.
+        const current = visible.successor orelse visible;
+        current.acquire();
+        break :blk current;
+    };
+    defer owner.release();
     if (server.isShuttingDown()) return;
     const fresh = Workspace.start(server, ws.root, crash_restarts) catch |err| {
-        log.err("{s}: failed to restart build system protocol: {t}", .{ ws.root, err });
-        reportStartFailure(server, ws.root, err, ws);
+        log.warn("{s}: failed to restart build system protocol: {t}", .{ ws.root, err });
+        reportStartFailure(server, ws.root, err, owner);
         return;
     };
     {
@@ -1299,4 +1330,84 @@ test "refreshRoot: a root directory spelled with another case is the same root" 
     try std.testing.expect(try refreshRoot(&server, variant));
     try std.testing.expect(server.root_has_build.items[0]);
     try std.testing.expect(!try refreshRoot(&server, variant));
+}
+
+fn testServer(server: *Server, out: *Io.Writer.Allocating, writer: *transport.Writer) !void {
+    writer.* = .{ .io = std.testing.io, .inner = &out.writer };
+    try server.init(std.testing.io, std.testing.allocator, writer);
+}
+
+fn problemCount(server: *Server) !usize {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const recorded = try server.health.snapshot(std.testing.io, arena_state.allocator());
+    return recorded.problems.len;
+}
+
+test "stopStrayProjects: clears a start failure of a sub-project that never started" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer: transport.Writer = undefined;
+    var server: Server = undefined;
+    try testServer(&server, &out, &writer);
+    defer server.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.zig", .data = "" });
+    try tmp.dir.createDirPath(std.testing.io, "sub");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sub/build.zig", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const sub = try std.fs.path.join(gpa, &.{ root, "sub" });
+    defer gpa.free(sub);
+    const root_uri = try uri.fromPath(gpa, root);
+    defer gpa.free(root_uri);
+    try addRoot(&server, root_uri);
+    {
+        server.roots_mutex.lockUncancelable(std.testing.io);
+        defer server.roots_mutex.unlock(std.testing.io);
+        try server.sub_projects.append(gpa, try gpa.dupe(u8, sub));
+    }
+
+    try std.testing.expect(isProjectActive(&server, sub));
+    reportStartFailure(&server, sub, error.FileNotFound, null);
+    try std.testing.expectEqual(1, try problemCount(&server));
+    // Still active: the failure describes why the project is not loaded
+    try std.testing.expect(!stopStrayProjects(&server));
+    try std.testing.expectEqual(1, try problemCount(&server));
+
+    {
+        server.roots_mutex.lockUncancelable(std.testing.io);
+        defer server.roots_mutex.unlock(std.testing.io);
+        for (server.sub_projects.items) |d| gpa.free(d);
+        server.sub_projects.clearRetainingCapacity();
+    }
+    try std.testing.expect(!stopStrayProjects(&server));
+    try std.testing.expectEqual(0, try problemCount(&server));
+}
+
+test "reportStartFailure: ignored while build system integration is disabled" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer: transport.Writer = undefined;
+    var server: Server = undefined;
+    try testServer(&server, &out, &writer);
+    defer server.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.zig", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const root_uri = try uri.fromPath(gpa, root);
+    defer gpa.free(root_uri);
+    try addRoot(&server, root_uri);
+
+    var config: Config = .{};
+    config.build_enable = false;
+    try config_sync.setConfig(&server, config);
+    try std.testing.expect(!isProjectActive(&server, root));
+    reportStartFailure(&server, root, error.FileNotFound, null);
+    try std.testing.expectEqual(0, try problemCount(&server));
 }
