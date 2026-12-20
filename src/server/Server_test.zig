@@ -1844,9 +1844,67 @@ test "function completions insert calls with placeholders only for clients that 
     try expectAddCompletion(snippet_client, Empty{}, "add(${1:a}, ${2:b})");
     try expectAddCompletion(Empty{}, Empty{}, null);
     try expectAddCompletion(.{ .textDocument = .{ .completion = .{ .completionItem = .{ .snippetSupport = false } } } }, Empty{}, null);
-    try expectAddCompletion(snippet_client, .{ .completion = .{ .snippets = false } }, null);
+    try expectAddCompletion(snippet_client, .{ .completion = .{ .snippets = false } }, "add(${1:a}, ${2:b})");
     try expectAddCompletion(snippet_client, .{ .completion = .{ .argument_placeholders = false } }, "add($1)");
     try expectAddCompletion(snippet_client, .{ .completion = .{ .call_snippets = false } }, null);
+    try expectAddCompletion(snippet_client, .{ .completion = .{ .snippets = false, .call_snippets = false } }, null);
+}
+
+test "completion.snippets and completion.call_snippets are independent" {
+    const Harness = @import("test_harness.zig").Harness;
+    const Empty = struct {};
+    const cases = [_]struct { snippets: bool, call_snippets: bool }{
+        .{ .snippets = true, .call_snippets = true },
+        .{ .snippets = false, .call_snippets = true },
+        .{ .snippets = true, .call_snippets = false },
+        .{ .snippets = false, .call_snippets = false },
+    };
+    const uri = "untitled:independent-snippets.zig";
+    const text =
+        \\fn add(a: u32, b: u32) u32 {
+        \\    return a + b;
+        \\}
+        \\pub fn main() void {
+        \\    
+        \\}
+        \\
+    ;
+    for (cases) |c| {
+        var h: Harness = undefined;
+        try h.start();
+        defer h.finish();
+        _ = try h.request("initialize", .{
+            .capabilities = .{ .textDocument = .{ .completion = .{ .completionItem = .{ .snippetSupport = true } } } },
+            .initializationOptions = .{ .completion = .{ .snippets = c.snippets, .call_snippets = c.call_snippets } },
+        });
+        try h.notify("initialized", Empty{});
+        try h.notify("textDocument/didOpen", .{ .textDocument = .{ .uri = uri, .languageId = "zig", .version = 1, .text = text } });
+        _ = try h.request("zig-analyzer/waitIdle", {});
+        const resp = try h.request("textDocument/completion", .{ .textDocument = .{ .uri = uri }, .position = .{ .line = 4, .character = 4 } });
+        const result = resp.object.get("result").?;
+        const items = if (result == .array) result.array.items else result.object.get("items").?.array.items;
+        const add_item = for (items) |it| {
+            if (std.mem.eql(u8, it.object.get("label").?.string, "add")) break it;
+        } else return error.MissingCompletion;
+        const if_item = for (items) |it| {
+            if (std.mem.eql(u8, it.object.get("label").?.string, "if")) break it;
+        } else return error.MissingCompletion;
+        if (c.call_snippets) {
+            try testing.expectEqual(2, add_item.object.get("insertTextFormat").?.integer);
+            try testing.expectEqualStrings("add(${1:a}, ${2:b})", add_item.object.get("textEdit").?.object.get("newText").?.string);
+        } else {
+            try testing.expect(add_item.object.get("insertTextFormat") == null);
+        }
+        if (c.snippets) {
+            try testing.expectEqual(2, if_item.object.get("insertTextFormat").?.integer);
+            try testing.expectEqual(15, if_item.object.get("kind").?.integer);
+        } else {
+            try testing.expect(if_item.object.get("insertTextFormat") == null);
+            try testing.expect(if_item.object.get("kind").?.integer != 15);
+        }
+        _ = try h.request("shutdown", {});
+        try h.notify("exit", {});
+    }
 }
 
 test "postfix try replaces the dot and the word and inserts `try` before the left-hand side" {

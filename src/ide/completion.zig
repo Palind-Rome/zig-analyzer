@@ -11,8 +11,9 @@
 //! `addKeywords` and `addPrimitives`); after `.` on a pointer, an optional, or an error union,
 //! postfix completions follow the members (see `addPostfix`).
 //! No completion in comments and strings (other than `@import("` and the paths of `build.zig.zon`).
-//! With snippets, functions and builtins complete as calls (see `addCallSnippets`), and common
-//! snippets are also offered where a statement or a declaration starts (see `addKeywordSnippets`).
+//! With `call_snippets`, functions and builtins complete as calls (see `addCallSnippets`); with
+//! `snippets`, common snippets are offered where a statement or a declaration starts (see
+//! `addKeywordSnippets`), along with `.try` and `.catch` postfix snippets (see `addPostfix`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -61,11 +62,12 @@ pub const Options = struct {
     /// A new import added by auto-import is placed where it belongs in an organized import block
     /// (configuration `imports.*`)
     imports: @import("../ide_db/organize_imports.zig").Options = .{},
-    /// Use snippets (the client supports them and they are enabled): functions complete as calls,
-    /// and common snippets are offered where a statement or a declaration starts
+    /// Offer statement, declaration, and postfix (`.try`, `.catch`) snippets (when the client
+    /// supports snippets and they are enabled)
     snippets: bool = false,
-    /// With `snippets`, functions and builtins complete as calls; otherwise as their name alone
-    call_snippets: bool = true,
+    /// Functions and builtins complete as calls (when the client supports snippets and they are
+    /// enabled); otherwise as their name alone
+    call_snippets: bool = false,
     /// Call snippets insert a placeholder for each argument; otherwise only the parentheses
     argument_placeholders: bool = true,
     /// Complete only paths (`@import` strings and the paths of `build.zig.zon`), with no items
@@ -180,7 +182,7 @@ pub fn complete(r: *Resolver, file: FileId, offset: u32, options: Options) resol
             }
         }
     }
-    if (name == null and !options.snippets) {
+    if (name == null and !options.snippets and !options.call_snippets) {
         try rankExpected(items.items, expected);
         return .{ .items = items.items, .is_incomplete = incomplete };
     }
@@ -247,8 +249,8 @@ pub fn complete(r: *Resolver, file: FileId, offset: u32, options: Options) resol
         }
         try items.appendSlice(r.arena, extra.items);
     }
+    if (options.call_snippets) try addCallSnippets(r, file, text, root, offset, visible, pos, items.items, options.argument_placeholders);
     if (options.snippets) {
-        if (options.call_snippets) try addCallSnippets(r, file, text, root, offset, visible, pos, items.items, options.argument_placeholders);
         if (pos) |p| try addKeywordSnippets(r, file, text, offset, visible, p, &items);
     }
     if (name) |n| try rank(r.arena, items.items, n.prefix, try expectedAt(r, file, offset, visible.at)) else try rankExpected(items.items, expected);
