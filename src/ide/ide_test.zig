@@ -9286,6 +9286,57 @@ test "completion: call snippets work without statement or postfix snippets" {
     }
 }
 
+test "completion: call snippets work on quoted identifiers without keyword snippets" {
+    const cases = [_]struct { []const u8, []const u8, []const u8, []const u8 }{
+        // Member calls (unfinished and closed)
+        .{ "fn t(s: *S) void {\n    s.@\"res<|>\n}", "reset", "reset()", "@\"res" },
+        .{ "fn t(s: S) void {\n    s.@\"ge<|>\n}", "get", "get(${1:index}, ${2:T}, ${3:value})", "@\"ge" },
+        .{ "fn t(s: *S) void {\n    s.@\"res<|>\"\n}", "reset", "reset()", "@\"res\"" },
+        // Scope references (closed and unfinished)
+        .{ "fn t() void {\n    @\"ad<|>d\"\n}", "add", "add(${1:a}, ${2:b})", "@\"add\"" },
+        .{ "fn t() void {\n    @\"ad<|>\n}", "add", "add(${1:a}, ${2:b})", "@\"ad" },
+        // Negative cases: function value expected, call parens already follow, declaration name
+        .{ "fn t() void {\n    _ = &@\"ad<|>d\";\n}", "add", "-", "@\"add\"" },
+        .{ "fn t() void {\n    _ = @\"ad<|>d\"();\n}", "add", "-", "@\"add\"" },
+        .{ "test @\"ad<|>d\" {}", "add", "missing", "" },
+    };
+    for (cases, 0..) |c, i| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const text = try std.mem.concat(w.arena.allocator(), u8, &.{ call_snippet_decls, c[0], "\n" });
+        const added = try w.add("/p/main.zig", text);
+        const got = try snippetOf(&w, added.file, added.cursor, c[1], .{ .auto_import = false, .snippets = false, .call_snippets = true });
+        testing.expectEqualStrings(c[2], got) catch |err| {
+            std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
+            return err;
+        };
+        if (c[3].len != 0) {
+            var ctx = w.db.beginRead(w.arena.allocator());
+            defer ctx.end();
+            var r = resolver(&w, &ctx);
+            const source = (try r.ctx.get(database.syntax.SourceText, added.file)).text;
+            const items = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = false, .call_snippets = true })).items;
+            const item = for (items) |it| {
+                if (it.kind != .keyword and std.mem.eql(u8, it.label, c[1])) break it;
+            } else return error.MissingItem;
+            try testing.expectEqualStrings(c[3], source[item.replace.?.start..item.replace.?.end]);
+        }
+    }
+    // Even with `snippets` on, quoted identifiers offer no keywords or statement snippets
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const added = try w.add("/p/main.zig", "fn t() void {\n    @\"if<|>\"\n}\n");
+    try testing.expectEqualStrings("missing", try snippetOf(&w, added.file, added.cursor, "if", .{ .auto_import = false, .snippets = true, .call_snippets = true }));
+    var ctx = w.db.beginRead(w.arena.allocator());
+    defer ctx.end();
+    var r = resolver(&w, &ctx);
+    for ((try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = true, .call_snippets = true })).items) |it| {
+        try testing.expect(it.kind != .keyword and it.kind != .snippet);
+    }
+}
+
 test "completion: call snippets without argument placeholders, and nothing changes without snippets" {
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "fn t() void {\n    ad<|>\n}", "add", "add($1)" },
