@@ -30,35 +30,50 @@ pub const Moves = std.AutoArrayHashMapUnmanaged(FileId, []const u8);
 /// paths, relative to the build root
 const build_functions = [_][]const u8{ "path", "pathList", "installFile", "installBinFile", "installLibFile" };
 
-/// The edits in `files` (files that may be edited) for `moves`, sorted by path; a file without
-/// edits is left out. The edits apply to the files before they are moved.
-pub fn edits(r: *Resolver, files: []const FileId, moves: *const Moves) resolve.Error![]const rename.FileEdits {
+pub const Edits = struct {
+    /// Sorted by path; a file without edits is left out
+    files: []const rename.FileEdits,
+    /// The files among them with an edited `@import` or `@embedFile` string: such a string is a
+    /// path only when the file's module imports no module under that name, which is not known
+    /// while the file's project is not loaded
+    imports: []const FileId,
+};
+
+/// The edits in `files` (files that may be edited) for `moves`. They apply to the files before
+/// they are moved.
+pub fn edits(r: *Resolver, files: []const FileId, moves: *const Moves) resolve.Error!Edits {
     const roots = try buildRoots(r, files, moves);
     var out: std.ArrayList(rename.FileEdits) = .empty;
+    var imports: std.ArrayList(FileId) = .empty;
     for (try search.byPath(r, files)) |file| {
         const path = r.ctx.db.env.vfs.path(file);
         const is_manifest = std.mem.eql(u8, std.fs.path.basename(path), "build.zig.zon");
         if (is_manifest) {
-            // The build root moves with the manifest, as with a `build.zig` (see `buildRoots`)
+            // Its paths cannot leave the directory it moves to, which no edit here can ensure
             if (moves.get(file)) |new| if (!std.mem.eql(u8, new, path)) continue;
         } else if (std.mem.endsWith(u8, path, ".zon")) continue;
         const dir = std.fs.path.dirname(path) orelse continue;
         const new_dir = std.fs.path.dirname(moves.get(file) orelse path) orelse continue;
         const relocated = !std.mem.eql(u8, dir, new_dir);
-        if (!relocated and !try mentions(r, file, moves)) continue;
+        const build_roots: []const BuildRoot = if (roots.get(file)) |list| list.items else &.{};
+        const root_moved = for (build_roots) |b| {
+            if (!std.mem.eql(u8, b.old, b.new)) break true;
+        } else false;
+        if (!relocated and !root_moved and !try mentions(r, file, moves)) continue;
         var scan: Scan = .{
             .r = r,
             .moves = moves,
             .file = file,
             .dir = dir,
             .new_dir = new_dir,
-            .build_roots = if (roots.get(file)) |list| list.items else &.{},
+            .build_roots = build_roots,
         };
         const root = (try r.ctx.get(syntax.ParseFile, file)).rootNode();
         if (is_manifest) try scan.walkManifest(root) else try scan.walk(root);
         if (scan.out.items.len != 0) try out.append(r.arena, .{ .file = file, .edits = scan.out.items });
+        if (scan.edits_import) try imports.append(r.arena, file);
     }
-    return out.items;
+    return .{ .files = out.items, .imports = imports.items };
 }
 
 /// Whether a string literal of `file` ends with the name of a moved file: a path to one does
@@ -70,11 +85,13 @@ fn mentions(r: *Resolver, file: FileId, moves: *const Moves) resolve.Error!bool 
     return false;
 }
 
-const BuildRoots = std.AutoHashMapUnmanaged(FileId, std.ArrayList([]const u8));
+/// A build root before and after the moves
+const BuildRoot = struct { old: []const u8, new: []const u8 };
+
+const BuildRoots = std.AutoHashMapUnmanaged(FileId, std.ArrayList(BuildRoot));
 
 /// The build roots each build script may run with: the directory of every `build.zig` that is the
-/// file itself or imports it through relative paths. A `build.zig` that is moved to another
-/// directory or name is left out: its build root changes with it.
+/// file itself or imports it through relative paths. It moves with the `build.zig`.
 fn buildRoots(r: *Resolver, files: []const FileId, moves: *const Moves) resolve.Error!BuildRoots {
     var known: std.AutoHashMapUnmanaged(FileId, void) = .empty;
     for (files) |f| try known.put(r.arena, f, {});
@@ -82,8 +99,10 @@ fn buildRoots(r: *Resolver, files: []const FileId, moves: *const Moves) resolve.
     for (files) |build_file| {
         const path = r.ctx.db.env.vfs.path(build_file);
         if (!std.mem.eql(u8, std.fs.path.basename(path), "build.zig")) continue;
-        if (moves.get(build_file)) |new| if (!std.mem.eql(u8, new, path)) continue;
-        const root = std.fs.path.dirname(path) orelse continue;
+        const root: BuildRoot = .{
+            .old = std.fs.path.dirname(path) orelse continue,
+            .new = std.fs.path.dirname(moves.get(build_file) orelse path) orelse continue,
+        };
         var seen: std.AutoArrayHashMapUnmanaged(FileId, void) = .empty;
         try seen.put(r.arena, build_file, {});
         var i: usize = 0;
@@ -111,19 +130,16 @@ const Scan = struct {
     /// Directory of `file` before and after the move
     dir: []const u8,
     new_dir: []const u8,
-    build_roots: []const []const u8,
+    build_roots: []const BuildRoot,
     out: std.ArrayList(rename.Edit) = .empty,
+    /// An `@import` or `@embedFile` string is edited (see `Edits.imports`)
+    edits_import: bool = false,
 
     fn walk(s: *Scan, node: SyntaxNode) resolve.Error!void {
         if (ast.cast(ast.BuiltinCall, node)) |call| {
             try s.builtinCall(call);
         } else if (s.build_roots.len != 0) {
-            if (ast.cast(ast.CallExpr, node)) |call| {
-                try s.buildCall(call);
-            } else if (ast.cast(ast.FieldInit, node)) |init| {
-                if (init.name()) |n| if (std.mem.eql(u8, n.text, "root_source_file")) if (init.value()) |v|
-                    if (try s.buildPath(v)) |edit| try s.out.append(s.r.arena, edit);
-            }
+            if (ast.cast(ast.CallExpr, node)) |call| try s.buildCall(call);
         }
         var it = node.children();
         while (it.nextNode()) |c| try s.walk(c);
@@ -167,6 +183,7 @@ const Scan = struct {
             if (graph.importTarget(s.file, path) != null) edit.text = try std.fmt.allocPrint(s.r.arena, "\"./{s}", .{edit.text[1..]});
         }
         try s.out.append(s.r.arena, edit);
+        s.edits_import = true;
     }
 
     fn buildCall(s: *Scan, call: ast.CallExpr) resolve.Error!void {
@@ -212,20 +229,21 @@ const Scan = struct {
         return if (r.ctx.db.env.vfs.samePath(r.ctx.db.env.vfs.path(it.file), build_file)) callee.bound else null;
     }
 
-    /// The edit of a path relative to the build root that names a moved file. A script that may
-    /// run with several build roots is edited only when the files its path names under them, as far
-    /// as they exist, need the same text.
+    /// The edit of a path relative to the build root, when the file or directory it names or the
+    /// build root moves. A script that may run with several build roots is edited only when the
+    /// same text is right for all of them: those under which the path names something, and those
+    /// under which a moved file takes the place the path names.
     fn buildPath(s: *Scan, arg: SyntaxNode) resolve.Error!?rename.Edit {
         const lit = try literal(s.r.arena, arg) orelse return null;
         var found: ?rename.Edit = null;
         var unchanged = false;
         for (s.build_roots) |root| {
-            const t = try s.target(root, lit.value) orelse return null;
-            if (!t.moved) {
-                if (s.build_roots.len > 1 and s.exists(t.old)) unchanged = true;
+            const t = try s.target(root.old, lit.value) orelse return null;
+            if (!t.moved and !s.exists(t.old)) {
+                if (try s.filled(root.new, lit.value)) unchanged = true;
                 continue;
             }
-            const edit = try s.replacement(lit, root, t) orelse {
+            const edit = try s.replacement(lit, root.new, t) orelse {
                 unchanged = true;
                 continue;
             };
@@ -233,6 +251,13 @@ const Scan = struct {
             found = edit;
         }
         return if (unchanged) null else found;
+    }
+
+    /// Whether a file is moved to the place that `path`, relative to directory `dir`, names
+    fn filled(s: *Scan, dir: []const u8, path: []const u8) resolve.Error!bool {
+        const place = try Vfs.resolve(.native, s.r.arena, dir, path) orelse return false;
+        for (s.moves.values()) |new| if (s.r.ctx.db.env.vfs.samePath(new, place)) return true;
+        return false;
     }
 
     /// The file a path names: its path before and after the moves

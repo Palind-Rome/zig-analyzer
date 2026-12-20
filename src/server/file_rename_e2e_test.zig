@@ -236,7 +236,6 @@ test "willRenameFiles: paths in build scripts" {
     try start(&h, &project);
     try testing.expectEqualStrings("", try moved(&h, &project, &files, &.{.{ "src/named.zig", "src/renamed.zig" }}));
     try testing.expectEqualStrings(
-        \\build.zig:20:40 "src/main.zig" -> "app/start.zig"
         \\build.zig:3:66 "src/main.zig" -> "app/start.zig"
         \\build.zig:5:38 "src/main.zig" -> "app/start.zig"
         \\build.zig:6:69 "src/main.zig" -> "app/start.zig"
@@ -250,6 +249,20 @@ test "willRenameFiles: paths in build scripts" {
         \\build.zig:6:52 "src/other.zig" -> "src/named.zig"
         \\src/main.zig:0:22 "other.zig" -> "./named.zig"
     , try moved(&h, &project, &files, &.{.{ "src/other.zig", "src/named.zig" }}));
+    // The build root moves with `build.zig`, also for the scripts it imports
+    try testing.expectEqualStrings(
+        \\build.zig:1:23 "build/helper.zig" -> "../build/helper.zig"
+        \\build.zig:3:66 "src/main.zig" -> "../src/main.zig"
+        \\build.zig:4:70 "src/other.zig" -> "../src/other.zig"
+        \\build.zig:5:38 "src/main.zig" -> "../src/main.zig"
+        \\build.zig:6:52 "src/other.zig" -> "../src/other.zig"
+        \\build.zig:6:69 "src/main.zig" -> "../src/main.zig"
+        \\build.zig:7:18 "src/main.zig" -> "../src/main.zig"
+        \\build/helper.zig:2:15 "src/main.zig" -> "../src/main.zig"
+        \\build/helper.zig:3:15 "build/helper.zig" -> "../build/helper.zig"
+    , try moved(&h, &project, &files, &.{.{ "build.zig", "sub/build.zig" }}));
+    // `build.zig` and the files it names move together: the paths stay valid
+    try testing.expectEqualStrings("", try moved(&h, &project, &files, &.{ .{ "build.zig", "sub/build.zig" }, .{ "build/helper.zig", "sub/build/helper.zig" }, .{ "src/main.zig", "sub/src/main.zig" }, .{ "src/other.zig", "sub/src/other.zig" } }));
     // A helper moves: its paths stay relative to the build root
     try testing.expectEqualStrings(
         \\build.zig:1:23 "build/helper.zig" -> "tools/helper.zig"
@@ -282,6 +295,8 @@ test "willRenameFiles: a build script shared by two build roots" {
     defer h.finish();
     try start(&h, &project);
     try testing.expectEqualStrings("shared.zig:2:15 \"only.zig\" -> \"one.zig\"", try moved(&h, &project, &files, &.{.{ "only.zig", "one.zig" }}));
+    // The file moves to where the path names it under the other root
+    try testing.expectEqualStrings("", try moved(&h, &project, &files, &.{.{ "only.zig", "sub/only.zig" }}));
     // The path names a file under each root: changing it for one would break the other
     try testing.expectEqualStrings("", try moved(&h, &project, &files, &.{.{ "both.zig", "two.zig" }}));
     try testing.expectEqualStrings("shared.zig:3:15 \"both.zig\" -> \"two.zig\"", try moved(&h, &project, &files, &.{ .{ "both.zig", "two.zig" }, .{ "sub/both.zig", "sub/two.zig" } }));
@@ -338,6 +353,88 @@ test "willRenameFiles: `.paths` of build.zig.zon" {
         try testing.expectEqualStrings("", try moved(&h, &project, &files, &.{.{ "zig-pkg/dep-hash/a.zig", "zig-pkg/dep-hash/b.zig" }}));
         // The build root moves with the manifest
         if (user.len == 0) try testing.expectEqualStrings("", try moved(&h, &project, &files, &.{ .{ "build.zig.zon", "sub/build.zig.zon" }, .{ "a.zig", "sub/a.zig" } }));
+        try stop(&h);
+    }
+}
+
+test "willRenameFiles: a file named through a symbolic link to its directory" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const files = [_]fixture.File{
+        .{ .path = "main.zig", .text = "const a = @import(\"real/a.zig\");\n" },
+        .{ .path = "real/a.zig", .text = "const b = @import(\"b.zig\");\n" },
+        .{ .path = "real/b.zig", .text = "" },
+    };
+    var project = try fixture.Project.create(&files);
+    defer project.deinit();
+    try project.tmp.dir.symLink(testing.io, "real", "link", .{ .is_directory = true });
+    var h: Harness = undefined;
+    try h.start();
+    defer h.finish();
+    try start(&h, &project);
+    try testing.expectEqualStrings("main.zig:0:18 \"real/a.zig\" -> \"real/c.zig\"", try moved(&h, &project, &files, &.{.{ "link/a.zig", "link/c.zig" }}));
+    try testing.expectEqualStrings(
+        \\main.zig:0:18 "real/a.zig" -> "real/sub/a.zig"
+        \\real/a.zig:0:18 "b.zig" -> "../b.zig"
+    , try moved(&h, &project, &files, &.{.{ "link/a.zig", "link/sub/a.zig" }}));
+    // Open under the path with the link: edited once, under that path
+    const a = h.arena.allocator();
+    try h.notify("textDocument/didOpen", .{ .textDocument = .{ .uri = try za.base.uri.fromPath(a, try project.path(a, "link/a.zig")), .languageId = "zig", .version = 1, .text = files[1].text } });
+    const open = [_]fixture.File{ files[0], .{ .path = "link/a.zig", .text = files[1].text }, files[1] };
+    try testing.expectEqualStrings(
+        \\link/a.zig:0:18 "b.zig" -> "../b.zig"
+        \\main.zig:0:18 "real/a.zig" -> "real/sub/a.zig"
+    , try moved(&h, &project, &open, &.{.{ "link/a.zig", "link/sub/a.zig" }}));
+    try stop(&h);
+}
+
+test "willRenameFiles: imports in a sub-project whose project is not loaded" {
+    const zon = ".{ .name = .ex, .version = \"0.0.0\", .fingerprint = 0x078d741312340005, .minimum_zig_version = \"0.17.0\", " ++
+        ".dependencies = .{ .lib = .{ .path = \"../..\" } }, .paths = .{\"\"} }\n";
+    const common = [_]fixture.File{
+        .{ .path = "build.zig", .text = "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    _ = b.addModule(\"lib\", .{ .root_source_file = b.path(\"lib.zig\") });\n}\n" },
+        .{ .path = "build.zig.zon", .text = ".{ .name = .lib, .version = \"0.0.0\", .fingerprint = 0xa90f3bcc12340005, .minimum_zig_version = \"0.17.0\", .paths = .{\"\"} }\n" },
+        .{ .path = "lib.zig", .text = "" },
+        .{ .path = "examples/ex/build.zig.zon", .text = zon },
+        .{ .path = "examples/ex/main.zig", .text = "const a = @import(\"a.zig\");\nconst b = @import(\"b.zig\");\npub fn main() void {}\n" },
+        .{ .path = "examples/ex/a.zig", .text = "" },
+        .{ .path = "examples/ex/b.zig", .text = "" },
+        .{ .path = "examples/ex/module.zig", .text = "" },
+    };
+    const files = common ++ [_]fixture.File{.{ .path = "examples/ex/build.zig", .text =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const mod = b.createModule(.{ .root_source_file = b.path("main.zig"), .target = b.graph.host });
+        \\    mod.addAnonymousImport("a.zig", .{ .root_source_file = b.path("module.zig") });
+        \\    b.installArtifact(b.addExecutable(.{ .name = "ex", .root_module = mod }));
+        \\}
+        \\
+    }};
+    {
+        var project = try fixture.Project.create(&files);
+        defer project.deinit();
+        var h: Harness = undefined;
+        try h.start();
+        defer h.finish();
+        try start(&h, &project);
+        // `@import("a.zig")` is the module, which is known only once the sub-project has loaded:
+        // the request loads it
+        try testing.expectEqualStrings("", try moved(&h, &project, &files, &.{.{ "examples/ex/a.zig", "examples/ex/c.zig" }}));
+        try testing.expectEqualStrings("examples/ex/main.zig:1:18 \"b.zig\" -> \"c.zig\"", try moved(&h, &project, &files, &.{.{ "examples/ex/b.zig", "examples/ex/c.zig" }}));
+        try stop(&h);
+    }
+    {
+        const broken = common ++ [_]fixture.File{.{ .path = "examples/ex/build.zig", .text = "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    _ = b.path(\"module.zig\");\n    missing_name();\n}\n" }};
+        var project = try fixture.Project.create(&broken);
+        defer project.deinit();
+        var h: Harness = undefined;
+        try h.start();
+        defer h.finish();
+        try start(&h, &project);
+        const message = try moved(&h, &project, &broken, &.{.{ "examples/ex/a.zig", "examples/ex/c.zig" }});
+        try testing.expect(std.mem.startsWith(u8, message, "cannot update the paths to the renamed files: files of the sub-project at "));
+        try testing.expect(std.mem.endsWith(u8, message, "its project failed to load, so which of its imports name modules is not known"));
+        // Paths of build scripts do not depend on the modules
+        try testing.expectEqualStrings("examples/ex/build.zig:2:15 \"module.zig\" -> \"mod.zig\"", try moved(&h, &project, &broken, &.{.{ "examples/ex/module.zig", "examples/ex/mod.zig" }}));
         try stop(&h);
     }
 }

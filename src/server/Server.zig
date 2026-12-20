@@ -1705,9 +1705,17 @@ pub fn subProjectState(server: *Server, dir: []const u8) SubProjectState {
     return .failed;
 }
 
-/// Why the references of a declaration named `name` in sub-projects (see `sub_projects`) cannot all
-/// be found now, or null. A sub-project matters when one of its files in the search scope mentions
-/// the name: its files resolve their imports by name (`@import("lib")`) only once its project has
+/// What a request needs the projects of sub-projects for (see `subProjectGap`)
+pub const SubProjectUse = union(enum) {
+    /// The references of a declaration with this name
+    name: []const u8,
+    /// Whether the `@import` and `@embedFile` strings in these files name modules
+    imports: []const Vfs.FileId,
+};
+
+/// Why what `what` asks about sub-projects (see `sub_projects`) is not known now, or null. For the
+/// references of a name, a sub-project matters when one of its files in the search scope mentions
+/// the name, and for imports when it has one of the files: its files resolve their imports by name (`@import("lib")`) only once its project has
 /// loaded, and until then they are not known to reach the declaration. With `build.sub_projects`
 /// on, the first time such sub-projects are not loaded, they are recorded in
 /// `handler_sub_projects` and `error.SubProjectsPending` is returned: the request starts their
@@ -1715,7 +1723,7 @@ pub fn subProjectState(server: *Server, dir: []const u8) SubProjectState {
 /// still not loaded then (its project failed to load or could not be started, or the wait was cut
 /// short), or not loaded with the setting off, leaves its uses out: `find` goes on without them,
 /// and `edit` fails with the reason.
-pub fn subProjectGap(server: *Server, r: *Resolver, name: []const u8, use: ScopeUse) !?[]const u8 {
+pub fn subProjectGap(server: *Server, r: *Resolver, what: SubProjectUse, use: ScopeUse) !?[]const u8 {
     if (!config_sync.buildFlags(server).build) return null;
     const dirs = blk: {
         server.roots_mutex.lockUncancelable(server.io);
@@ -1730,8 +1738,15 @@ pub fn subProjectGap(server: *Server, r: *Resolver, name: []const u8, use: Scope
     for (dirs) |dir| {
         const state = server.subProjectState(dir);
         if (state == .loaded) continue;
-        if (scope == null) scope = try server.searchScope(r);
-        if (!try server.mentionedUnder(r, scope.?, dir, name)) continue;
+        switch (what) {
+            .name => |name| {
+                if (scope == null) scope = try server.searchScope(r);
+                if (!try server.mentionedUnder(r, scope.?, dir, name)) continue;
+            },
+            .imports => |files| for (files) |f| {
+                if (server.vfs.isUnder(server.vfs.path(f), dir)) break;
+            } else continue,
+        }
         try missing.append(r.arena, .{ .dir = dir, .state = state });
     }
     if (missing.items.len == 0) return null;
@@ -1749,7 +1764,10 @@ pub fn subProjectGap(server: *Server, r: *Resolver, name: []const u8, use: Scope
         .failed => "its project failed to load",
         .unloaded => "its project could not be started",
     };
-    return try std.fmt.allocPrint(r.arena, "files of the sub-project at {s} mention it, but {s}, so its uses there are not known", .{ m.dir, why });
+    return switch (what) {
+        .name => try std.fmt.allocPrint(r.arena, "files of the sub-project at {s} mention it, but {s}, so its uses there are not known", .{ m.dir, why }),
+        .imports => try std.fmt.allocPrint(r.arena, "files of the sub-project at {s} may import them, but {s}, so which of its imports name modules is not known", .{ m.dir, why }),
+    };
 }
 
 /// Whether a file of `scope` under directory `dir` has an identifier `name`: the same filter that
