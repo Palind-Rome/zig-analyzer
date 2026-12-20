@@ -24,6 +24,7 @@ const config_sync = @import("config_sync.zig");
 const file_changes = @import("file_changes.zig");
 const indexing = @import("indexing.zig");
 const publishing = @import("publishing.zig");
+const health = @import("health.zig");
 const Pending = Server.Pending;
 const SubProjectWait = Server.SubProjectWait;
 const Toolchain = Server.Toolchain;
@@ -59,8 +60,10 @@ pub fn stopProjects(server: *Server) void {
         defer server.workspaces_mutex.unlock(server.io);
         const list = server.gpa.dupe(*Workspace, server.workspaces.items) catch return;
         server.workspaces.clearRetainingCapacity();
+        _ = health.clearProjectsQuiet(server);
         break :blk list;
     };
+    health.changed(server);
     defer releaseList(server, server.gpa, list);
     var stale: std.ArrayList(Vfs.FileId) = .empty;
     defer stale.deinit(server.gpa);
@@ -169,13 +172,18 @@ pub fn refreshRoot(server: *Server, dir: []const u8) Allocator.Error!bool {
     // Open files: single-file mode results no longer apply, or they switch to single-file mode
     publishing.publishOpenFiles(server);
     server.single.reconcile();
+    health.changed(server);
     return true;
 }
 
 pub fn startProjects(server: *Server) void {
-    server.started = true;
+    const config = server.config.load(.acquire);
+    if (!server.started) {
+        server.started = true;
+        if (config.zig_path) |path| server.startup_zig_path = server.gpa.dupe(u8, path) catch null;
+    }
     server.busyBegin();
-    server.bg_group.concurrent(server.io, startup, .{server}) catch |err| {
+    server.bg_group.concurrent(server.io, startup, .{ server, config }) catch |err| {
         endStartup(server);
         server.busyEnd();
         log.err("failed to start project loading task: {t}", .{err});
@@ -207,23 +215,23 @@ const version_mismatch_message = "zig {s} differs from zig {s} that zig-analyzer
 
 /// Queries the zig environment and starts the build
 /// system protocol for each workspace with a build.zig
-fn startup(server: *Server) Io.Cancelable!void {
+fn startup(server: *Server, config: *const Config) Io.Cancelable!void {
     defer server.busyEnd();
     defer endStartup(server);
     // The origin rules (the Zig installation and the global cache) are known from here on, also
     // when the zig environment cannot be queried
     defer indexing.scheduleScan(server);
-    const config = server.config.load(.acquire);
     const queried = ZigEnv.query(server.gpa, server.io, config.zig_path) catch |err| {
         if (err == error.Canceled) return error.Canceled;
         // `zig build test` deliberately cannot find zig (see `ZigEnv.query`)
         if (@import("builtin").is_test and !@import("build_options").zig_tests) return;
         const message = std.fmt.allocPrint(server.gpa, "cannot run {s} env ({t}): the standard library, named modules, and compiler diagnostics are unavailable; set zig.path to the zig executable", .{ config.zig_path orelse "zig", err }) catch null;
         defer if (message) |m| server.gpa.free(m);
-        server.showWarning(message orelse "cannot run zig env: the standard library, named modules, and compiler diagnostics are unavailable; set zig.path to the zig executable");
+        health.report(server, .zig_env, null, message orelse "cannot run zig env: the standard library, named modules, and compiler diagnostics are unavailable; set zig.path to the zig executable");
         return;
     };
     const detected = ownEnv(server, queried) catch return log.err("out of memory while storing the zig environment", .{});
+    health.clear(server, .zig_env, null);
     {
         server.env_mutex.lockUncancelable(server.io);
         defer server.env_mutex.unlock(server.io);
@@ -254,7 +262,7 @@ fn startup(server: *Server) Io.Cancelable!void {
             const built = @import("builtin").zig_version_string;
             const message = std.fmt.allocPrint(server.gpa, version_mismatch_message, .{ env.version, built, built, env.version }) catch null;
             defer if (message) |m| server.gpa.free(m);
-            server.showWarningOnce(message orelse "zig version differs from the one zig-analyzer was built with");
+            health.report(server, .zig_version, null, message orelse "zig version differs from the one zig-analyzer was built with");
         }
         const exe = server.gpa.dupe(u8, env.zig_exe) catch return;
         server.db.beginWriteOf(comptime Db.inputSet(&.{live.LiveBackend}), .unordered);
@@ -372,7 +380,11 @@ fn applyZigPaths(server: *Server) Io.Cancelable!ZigPathsChange {
             return .{};
         };
     } else if (default_builtin) |p| gpa.free(p);
-    if (notes.end != 0) server.showWarning(notes.buffered());
+    if (notes.end != 0) {
+        health.report(server, .zig_paths, null, notes.buffered());
+    } else {
+        health.clear(server, .zig_paths, null);
+    }
     return change;
 }
 
@@ -430,6 +442,7 @@ pub fn reloadZigPathsTask(server: *Server) Io.Cancelable!void {
     // inference results may change
     publishing.publishOpenFiles(server);
     server.single.reconcile();
+    health.changed(server);
 }
 
 /// Compile context of a file: decides whether it can be compiled as a root in single-file mode, and
@@ -582,6 +595,7 @@ pub fn wakeProjectWaiters(server: *Server) void {
 
 fn endStartup(server: *Server) void {
     server.startup_ended.store(true, .release);
+    health.changed(server);
     wakeProjectWaiters(server);
     // No project load may follow (single-file mode): start the auto-import index now. With
     // projects, the end of their first load calls this too.
@@ -605,23 +619,40 @@ pub fn startWorkspace(server: *Server, root: []const u8) void {
         for (server.workspaces.items) |w| if (server.vfs.samePath(w.root, root)) return;
     }
     const ws = Workspace.start(server, root, 0) catch |err| {
-        log.err("{s}: failed to start build system protocol: {t}", .{ root, err });
+        log.warn("{s}: failed to start build system protocol: {t}", .{ root, err });
+        reportStartFailure(server, root, err, null);
         return;
     };
-    server.workspaces_mutex.lockUncancelable(server.io);
-    defer server.workspaces_mutex.unlock(server.io);
-    // The list takes over the reference returned by `start`. If the server began shutting down
-    // meanwhile (stopping the projects missed this one, and waiting for idle would never end), a
-    // project was started for the same root directory meanwhile, the root directory was removed or
-    // lost its build.zig meanwhile (or, for a sub-project, it is no longer one or loading them was
-    // turned off), or the list cannot grow, the new instance is discarded. A removal updates the
-    // root directories (and the setting) before it takes the project out of this list, so either it
-    // is seen here or it finds the project in the list.
-    const added = !server.shutting_down and startsProject(server, root) and visibleFor(server, root) == null and
-        (if (server.workspaces.append(server.gpa, ws)) |_| true else |_| false);
-    if (!added) ws.stop();
-    ws.placed.set(server.io);
-    if (!added) ws.release();
+    var message_buf: [2048]u8 = undefined;
+    const settings_message = formatProjectSettingsWarning(server, ws, &message_buf);
+    var placed: ?*Workspace = null;
+    {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        // The list takes over the reference returned by `start`. If the server began shutting down
+        // meanwhile (stopping the projects missed this one, and waiting for idle would never end), a
+        // project was started for the same root directory meanwhile, the root directory was removed or
+        // lost its build.zig meanwhile (or, for a sub-project, it is no longer one or loading them was
+        // turned off), or the list cannot grow, the new instance is discarded. A removal updates the
+        // root directories (and the setting) before it takes the project out of this list, so either it
+        // is seen here or it finds the project in the list.
+        const added = !server.shutting_down and startsProject(server, root) and visibleFor(server, root) == null and
+            (if (server.workspaces.append(server.gpa, ws)) |_| true else |_| false);
+        if (added) {
+            // Before `placed` lets the background task detach this instance: the settings warning
+            // is recorded for this placement and cannot be lost to a later replacement
+            _ = applyProjectSettingsLocked(server, ws.root, settings_message);
+            ws.acquire();
+            placed = ws;
+        } else ws.stop();
+        ws.placed.set(server.io);
+        if (!added) ws.release();
+    }
+    if (placed) |w| {
+        defer w.release();
+        health.changed(server);
+        if (settings_message) |m| server.sendWarningMessage(m);
+    }
 }
 
 /// `root` is a root directory recorded as having a build.zig
@@ -653,6 +684,12 @@ fn startsProject(server: *Server, root: []const u8) bool {
         if (has_build and server.vfs.isUnder(root, r)) return true;
     }
     return false;
+}
+
+/// Whether directory `root` is a project that can currently be started: build system integration
+/// is enabled, and `root` is a workspace root with a `build.zig` or an eligible sub-project
+pub fn isProjectActive(server: *Server, root: []const u8) bool {
+    return config_sync.buildFlags(server).build and startsProject(server, root);
 }
 
 /// The innermost sub-project (see `sub_projects`) whose directory contains `path`, with
@@ -717,7 +754,31 @@ pub fn stopStrayProjects(server: *Server) bool {
         removeProject(server, ws.root);
         stopped = true;
     };
+    clearInactiveStartFailures(server);
     return stopped;
+}
+
+/// Clears start failures whose project can no longer be started. They can belong to a sub-project
+/// that never got a `Workspace` instance, so no instance removal clears them.
+fn clearInactiveStartFailures(server: *Server) void {
+    var arena_state: std.heap.ArenaAllocator = .init(server.gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var changed = false;
+    {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        // `project_failed` entries change only under `workspaces_mutex`: the snapshot cannot be
+        // stale while the inactive ones are removed here
+        const recorded = server.health.snapshot(server.io, a) catch return;
+        for (recorded.problems) |p| {
+            if (p.kind != .project_failed) continue;
+            const root = p.root orelse continue;
+            if (startsProject(server, root)) continue;
+            changed = health.clearQuiet(server, .project_failed, root) or changed;
+        }
+    }
+    if (changed) health.changed(server);
 }
 
 /// Finds the sub-projects (see `sub_projects`) among the build.zig files of a scan (`files`, the
@@ -798,6 +859,7 @@ pub fn refreshSubProjects(server: *Server, a: Allocator, files: []const []const 
     startOpenSubProjects(server);
     publishing.publishOpenFiles(server);
     server.single.reconcile();
+    health.changed(server);
 }
 
 /// Whether `list` has a path that is `path` (see `Vfs.samePath`)
@@ -839,6 +901,7 @@ pub fn addRoot(server: *Server, root_uri: []const u8) !void {
         owned = false;
     }
     if (has_build and zigEnv(server) != null) startWorkspace(server, normalized);
+    health.changed(server);
 }
 
 /// Removes a workspace root directory: stops its project and those of its sub-projects, and clears
@@ -874,7 +937,9 @@ fn removeProject(server: *Server, root: []const u8) void {
             removed = server.workspaces.orderedRemove(i);
             break;
         };
+        _ = health.clearProjectQuiet(server, root);
     }
+    health.changed(server);
     const ws = removed orelse return;
     defer ws.release();
     wakeProjectWaiters(server);
@@ -910,6 +975,119 @@ pub fn didChangeWorkspaceFolders(server: *Server, arena: Allocator, params: type
 /// configuration finishes): meanwhile the list still holds the old instance, whose model, compile
 /// set and compiler diagnostics stay in effect, and build requests are forwarded to the new
 /// instance (see `requestBuild`).
+/// How a project problem is reported: stored only, also recorded in the warning history, or
+/// recorded and shown as a warning
+pub const ProjectReport = enum { silent, record, show };
+
+/// Whether `ws` is the instance currently doing work for its project: the visible instance while
+/// no replacement is pending, or the pending replacement
+fn isCurrentLocked(server: *Server, ws: *Workspace) bool {
+    for (server.workspaces.items) |w| {
+        if (w.successor) |successor| {
+            if (successor == ws) return true;
+        } else if (w == ws) return true;
+    }
+    return false;
+}
+
+/// Records a problem of the project of `ws`, validating under `workspaces_mutex` that `ws` is
+/// still the project's current instance so late events of a replaced or removed instance cannot
+/// overwrite the current health state
+pub fn reportProjectProblem(server: *Server, ws: *Workspace, kind: health.Kind, message: []const u8, mode: ProjectReport) void {
+    var changed = false;
+    {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        if (!isCurrentLocked(server, ws) or ws.isStopping()) return;
+        changed = health.setQuiet(server, kind, ws.root, message);
+        if (mode != .silent) changed = health.recordWarningQuiet(server, kind.source(), message) or changed;
+    }
+    if (changed) health.changed(server);
+    if (mode == .show) server.sendWarningMessage(message);
+}
+
+/// Clears a problem of the project of `ws` if `ws` is still its current instance
+pub fn clearProjectProblem(server: *Server, ws: *Workspace, kind: health.Kind) void {
+    var changed = false;
+    {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        if (!isCurrentLocked(server, ws) or ws.isStopping()) return;
+        changed = health.clearQuiet(server, kind, ws.root);
+    }
+    if (changed) health.changed(server);
+}
+
+/// The warning text for the project configuration (`zig-analyzer.zon`) of `ws`, or null when
+/// there is none (the file is absent or valid). Written into `buf`.
+fn formatProjectSettingsWarning(server: *Server, ws: *const Workspace, buf: *[2048]u8) ?[]const u8 {
+    const project = ws.project orelse return null;
+    if (project.warnings.len == 0) return null;
+    var w: std.Io.Writer = .fixed(buf);
+    if (std.fs.path.join(server.gpa, &.{ ws.root, Server.Config.project_file })) |path| {
+        defer server.gpa.free(path);
+        w.print("{s}: ", .{path}) catch {};
+    } else |_| w.print("{s}: ", .{Server.Config.project_file}) catch {};
+    for (project.warnings, 0..) |msg, i| w.print("{s}{s}", .{ if (i > 0) "; " else "", msg }) catch break;
+    return w.buffered();
+}
+
+/// Applies the settings warning (or its absence, clearing the problem) without notifying; the
+/// caller holds `workspaces_mutex` and is placing `root` or checking a failed start.
+fn applyProjectSettingsLocked(server: *Server, root: []const u8, message: ?[]const u8) bool {
+    if (message) |m| {
+        const changed = health.setQuiet(server, .settings, root, m);
+        return health.recordWarningQuiet(server, .settings, m) or changed;
+    }
+    return health.clearQuiet(server, .settings, root);
+}
+
+/// Reconciles the parsed settings of a `Workspace.start` that failed before placement. `owner` is
+/// the instance a restart replaces; null for an initial start. The state is applied only if the
+/// root is still active and the replacing instance, if any, is still current.
+pub fn reconcileFailedStartSettings(server: *Server, ws: *Workspace, owner: ?*Workspace) void {
+    var buf: [2048]u8 = undefined;
+    const message = formatProjectSettingsWarning(server, ws, &buf);
+    var changed = false;
+    {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        if (server.shutting_down or !config_sync.buildFlags(server).build) return;
+        if (owner) |o| {
+            if (!isCurrentLocked(server, o)) return;
+        } else {
+            if (!startsProject(server, ws.root) or visibleFor(server, ws.root) != null) return;
+        }
+        changed = applyProjectSettingsLocked(server, ws.root, message);
+    }
+    if (changed) health.changed(server);
+    if (message) |m| server.sendWarningMessage(m);
+}
+
+/// Reports that the build system of `root` could not be started. `owner` is the instance whose
+/// replacement is being started; null when no instance exists yet. Skips roots that were removed
+/// meanwhile.
+fn reportStartFailure(server: *Server, root: []const u8, err: anyerror, owner: ?*Workspace) void {
+    var buf: [1024]u8 = undefined;
+    const message = std.fmt.bufPrint(&buf, "cannot start the build system of {s} ({t}): compiler diagnostics are unavailable", .{ root, err }) catch
+        "cannot start the build system: compiler diagnostics are unavailable";
+    var changed = false;
+    {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        if (server.shutting_down or !config_sync.buildFlags(server).build) return;
+        if (owner) |ws| {
+            if (!isCurrentLocked(server, ws)) return;
+        } else {
+            if (!startsProject(server, root) or visibleFor(server, root) != null) return;
+        }
+        changed = health.setQuiet(server, .project_failed, root, message);
+        changed = health.recordWarningQuiet(server, .project, message) or changed;
+    }
+    if (changed) health.changed(server);
+    server.sendWarningMessage(message);
+}
+
 pub fn restartWorkspace(server: *Server, ws: *Workspace, crash_restarts: u8) void {
     // The maker exited while idle after a completed build, or before the first result of an
     // instance that was to repeat one: the new instance's first build repeats that build unless
@@ -930,17 +1108,24 @@ pub fn restartWorkspace(server: *Server, ws: *Workspace, crash_restarts: u8) voi
         indexing.requestAutoImportIndex(server);
     };
     ws.stop();
-    {
+    const owner = blk: {
         server.workspaces_mutex.lockUncancelable(server.io);
         defer server.workspaces_mutex.unlock(server.io);
         // The project has been removed
         const visible = visibleFor(server, ws.root) orelse return;
         visible.stop();
         if (visible.successor) |pending| pending.stop();
-    }
+        // The instance the restart replaces: a failure to start its replacement belongs to it.
+        // Keep it alive until the outcome is known; it can be removed from the list meanwhile.
+        const current = visible.successor orelse visible;
+        current.acquire();
+        break :blk current;
+    };
+    defer owner.release();
     if (server.isShuttingDown()) return;
-    const fresh = Workspace.start(server, ws.root, crash_restarts) catch |err| {
-        log.err("{s}: failed to restart build system protocol: {t}", .{ ws.root, err });
+    const fresh = Workspace.startWithOwner(server, ws.root, crash_restarts, owner) catch |err| {
+        log.warn("{s}: failed to restart build system protocol: {t}", .{ ws.root, err });
+        reportStartFailure(server, ws.root, err, owner);
         return;
     };
     {
@@ -948,24 +1133,39 @@ pub fn restartWorkspace(server: *Server, ws: *Workspace, crash_restarts: u8) voi
         defer fresh.mutex.unlock(server.io);
         fresh.repeats = repeats;
     }
-    server.workspaces_mutex.lockUncancelable(server.io);
-    defer server.workspaces_mutex.unlock(server.io);
-    // The server began shutting down while the new instance was starting, or the project has been
-    // removed: discard the new instance
-    const visible = (if (server.shutting_down) null else visibleFor(server, ws.root)) orelse {
-        fresh.stop();
+    var message_buf: [2048]u8 = undefined;
+    const settings_message = formatProjectSettingsWarning(server, fresh, &message_buf);
+    var placed: ?*Workspace = null;
+    {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        // The server began shutting down while the new instance was starting, or the project has been
+        // removed: discard the new instance
+        const visible = (if (server.shutting_down) null else visibleFor(server, ws.root)) orelse {
+            fresh.stop();
+            fresh.placed.set(server.io);
+            fresh.release();
+            return;
+        };
+        // A new instance created earlier (or by a concurrent restart) that has not yet replaced the old
+        // instance is discarded too
+        if (visible.successor) |pending| {
+            pending.stop();
+            pending.release();
+        }
+        visible.successor = fresh;
+        // Before `placed` lets the background task report configuration errors and detach this
+        // instance: the settings warning belongs to this replacement's configuration
+        _ = applyProjectSettingsLocked(server, fresh.root, settings_message);
         fresh.placed.set(server.io);
-        fresh.release();
-        return;
-    };
-    // A new instance created earlier (or by a concurrent restart) that has not yet replaced the old
-    // instance is discarded too
-    if (visible.successor) |pending| {
-        pending.stop();
-        pending.release();
+        fresh.acquire();
+        placed = fresh;
     }
-    visible.successor = fresh;
-    fresh.placed.set(server.io);
+    if (placed) |w| {
+        defer w.release();
+        health.changed(server);
+        if (settings_message) |m| server.sendWarningMessage(m);
+    }
 }
 
 /// When a new instance replaces the old one. `built`: the first build finished (or configuration
@@ -983,18 +1183,22 @@ pub const PromoteStage = enum { configured, built };
 /// reference the list held, which the caller releases); returns null when `ws`
 /// is not a new instance waiting to replace one, or when it is not yet time.
 pub fn promote(server: *Server, ws: *Workspace, stage: PromoteStage) ?*Workspace {
-    server.workspaces_mutex.lockUncancelable(server.io);
-    defer server.workspaces_mutex.unlock(server.io);
-    if (server.shutting_down) return null;
-    for (server.workspaces.items) |*w| if (w.*.successor == ws) {
-        const old = w.*;
-        if (stage == .configured and old.inModuleGraph()) return null;
-        // The list takes over the reference held by `successor`
-        old.successor = null;
-        w.* = ws;
-        return old;
+    const old = blk: {
+        server.workspaces_mutex.lockUncancelable(server.io);
+        defer server.workspaces_mutex.unlock(server.io);
+        if (server.shutting_down) return null;
+        for (server.workspaces.items) |*w| if (w.*.successor == ws) {
+            const old = w.*;
+            if (stage == .configured and old.inModuleGraph()) return null;
+            // The list takes over the reference held by `successor`
+            old.successor = null;
+            w.* = ws;
+            break :blk old;
+        };
+        return null;
     };
-    return null;
+    health.changed(server);
+    return old;
 }
 
 /// The new instance `ws` created by a restart will not proceed (the maker keeps crashing, exited
@@ -1016,6 +1220,7 @@ pub fn abandon(server: *Server, ws: *Workspace) void {
     // The reference held by `successor` (the caller holds another one)
     ws.release();
     old.clearResult();
+    health.changed(server);
 }
 
 /// The configuration of the new instance `ws` created by a restart failed: when the old instance
@@ -1038,6 +1243,7 @@ pub fn keepOnConfigurationFailure(server: *Server, ws: *Workspace) ?*Workspace {
     };
     // The reference held by `successor` (the caller holds another one)
     ws.release();
+    health.changed(server);
     return old;
 }
 
@@ -1194,4 +1400,191 @@ test "refreshRoot: a root directory spelled with another case is the same root" 
     try std.testing.expect(try refreshRoot(&server, variant));
     try std.testing.expect(server.root_has_build.items[0]);
     try std.testing.expect(!try refreshRoot(&server, variant));
+}
+
+fn testServer(server: *Server, out: *Io.Writer.Allocating, writer: *transport.Writer) !void {
+    writer.* = .{ .io = std.testing.io, .inner = &out.writer };
+    try server.init(std.testing.io, std.testing.allocator, writer);
+}
+
+fn problemCount(server: *Server) !usize {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const recorded = try server.health.snapshot(std.testing.io, arena_state.allocator());
+    return recorded.problems.len;
+}
+
+test "stopStrayProjects: clears a start failure of a sub-project that never started" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer: transport.Writer = undefined;
+    var server: Server = undefined;
+    try testServer(&server, &out, &writer);
+    defer server.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.zig", .data = "" });
+    try tmp.dir.createDirPath(std.testing.io, "sub");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sub/build.zig", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const sub = try std.fs.path.join(gpa, &.{ root, "sub" });
+    defer gpa.free(sub);
+    const root_uri = try uri.fromPath(gpa, root);
+    defer gpa.free(root_uri);
+    try addRoot(&server, root_uri);
+    {
+        server.roots_mutex.lockUncancelable(std.testing.io);
+        defer server.roots_mutex.unlock(std.testing.io);
+        try server.sub_projects.append(gpa, try gpa.dupe(u8, sub));
+    }
+
+    try std.testing.expect(isProjectActive(&server, sub));
+    reportStartFailure(&server, sub, error.FileNotFound, null);
+    try std.testing.expectEqual(1, try problemCount(&server));
+    // Still active: the failure describes why the project is not loaded
+    try std.testing.expect(!stopStrayProjects(&server));
+    try std.testing.expectEqual(1, try problemCount(&server));
+
+    {
+        server.roots_mutex.lockUncancelable(std.testing.io);
+        defer server.roots_mutex.unlock(std.testing.io);
+        for (server.sub_projects.items) |d| gpa.free(d);
+        server.sub_projects.clearRetainingCapacity();
+    }
+    try std.testing.expect(!stopStrayProjects(&server));
+    try std.testing.expectEqual(0, try problemCount(&server));
+}
+
+test "reportStartFailure: ignored while build system integration is disabled" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer: transport.Writer = undefined;
+    var server: Server = undefined;
+    try testServer(&server, &out, &writer);
+    defer server.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.zig", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const root_uri = try uri.fromPath(gpa, root);
+    defer gpa.free(root_uri);
+    try addRoot(&server, root_uri);
+
+    var config: Config = .{};
+    config.build_enable = false;
+    try config_sync.setConfig(&server, config);
+    try std.testing.expect(!isProjectActive(&server, root));
+    reportStartFailure(&server, root, error.FileNotFound, null);
+    try std.testing.expectEqual(0, try problemCount(&server));
+}
+
+test "clearProjectProblem: a stopped owner cannot clear a replacement's start failure" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer: transport.Writer = undefined;
+    var server: Server = undefined;
+    try testServer(&server, &out, &writer);
+    defer server.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.zig", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const root_uri = try uri.fromPath(gpa, root);
+    defer gpa.free(root_uri);
+    try addRoot(&server, root_uri);
+    reportStartFailure(&server, root, error.FileNotFound, null);
+    try std.testing.expectEqual(1, try problemCount(&server));
+
+    // A handler of the stopped instance that was being replaced must not clear the failure
+    const ws = try gpa.create(Workspace);
+    ws.* = .{
+        .server = &server,
+        .gpa = gpa,
+        .root = try gpa.dupe(u8, root),
+        .env = undefined,
+        .config = .{},
+        .stopping = true,
+        .refs = .init(1),
+    };
+    try server.workspaces.append(gpa, ws);
+    clearProjectProblem(&server, ws, .project_failed);
+    try std.testing.expectEqual(1, try problemCount(&server));
+}
+
+test "reconcileFailedStartSettings: records active failures and ignores stale starts" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer: transport.Writer = undefined;
+    var server: Server = undefined;
+    try testServer(&server, &out, &writer);
+    defer server.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.zig", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const root_uri = try uri.fromPath(gpa, root);
+    defer gpa.free(root_uri);
+    try addRoot(&server, root_uri);
+
+    // A failed initial start of an active root records the configuration warnings it parsed
+    const failed = try gpa.create(Workspace);
+    failed.* = .{
+        .server = &server,
+        .gpa = gpa,
+        .root = try gpa.dupe(u8, root),
+        .env = undefined,
+        .config = .{},
+        .project = try Server.Config.parseProject(gpa, ".{ .log = .{ .level = .err } }"),
+        .refs = .init(1),
+    };
+    defer failed.release();
+    reconcileFailedStartSettings(&server, failed, null);
+    try std.testing.expectEqual(1, try problemCount(&server));
+
+    // A failed start whose replacing instance is no longer current cannot clear the problem
+    const stale_owner = try gpa.create(Workspace);
+    stale_owner.* = .{
+        .server = &server,
+        .gpa = gpa,
+        .root = try gpa.dupe(u8, root),
+        .env = undefined,
+        .config = .{},
+        .refs = .init(1),
+    };
+    defer stale_owner.release();
+    const stale_failed = try gpa.create(Workspace);
+    stale_failed.* = .{
+        .server = &server,
+        .gpa = gpa,
+        .root = try gpa.dupe(u8, root),
+        .env = undefined,
+        .config = .{},
+        .refs = .init(1),
+    };
+    defer stale_failed.release();
+    reconcileFailedStartSettings(&server, stale_failed, stale_owner);
+    try std.testing.expectEqual(1, try problemCount(&server));
+
+    // A failed restart of the current instance clears an obsolete settings warning when its
+    // configuration file is gone
+    const owner = try gpa.create(Workspace);
+    owner.* = .{
+        .server = &server,
+        .gpa = gpa,
+        .root = try gpa.dupe(u8, root),
+        .env = undefined,
+        .config = .{},
+        .refs = .init(1),
+    };
+    try server.workspaces.append(gpa, owner);
+    reconcileFailedStartSettings(&server, stale_failed, owner);
+    try std.testing.expectEqual(0, try problemCount(&server));
 }

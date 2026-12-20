@@ -35,6 +35,7 @@ const indexing = @import("indexing.zig");
 const project_set = @import("project_set.zig");
 const publishing = @import("publishing.zig");
 const origin = @import("origin.zig");
+const health = @import("health.zig");
 const bsp = za.project.bsp;
 const builtin = za.project.builtin;
 const ZigEnv = za.project.ZigEnv;
@@ -213,6 +214,12 @@ const generated_recompute_cost_factor = 4;
 /// reference owned by the caller; the caller sets `placed` once it has decided where the instance
 /// goes.
 pub fn start(server: *Server, root: []const u8, crash_restarts: u8) !*Workspace {
+    return startWithOwner(server, root, crash_restarts, null);
+}
+
+/// Like `start`; `owner` is the instance a restart replaces (null for the first start), used to
+/// discard settings updates of a start that became obsolete before placement.
+pub fn startWithOwner(server: *Server, root: []const u8, crash_restarts: u8, owner: ?*Workspace) !*Workspace {
     const gpa = server.gpa;
     const env = project_set.zigEnv(server) orelse return error.ZigNotFound;
     const ws = try gpa.create(Workspace);
@@ -234,6 +241,19 @@ pub fn start(server: *Server, root: []const u8, crash_restarts: u8) !*Workspace 
     errdefer ws.config.deinit(gpa);
     ws.project = try loadProjectConfig(server, root);
     errdefer if (ws.project) |*p| p.deinit(gpa);
+    startAfterConfig(server, ws) catch |err| {
+        project_set.reconcileFailedStartSettings(server, ws, owner);
+        return err;
+    };
+    return ws;
+}
+
+/// Starts the maker and the background task of `ws` after its configuration was loaded; the
+/// project configuration is still alive if this fails, so settings warnings can be reconciled.
+fn startAfterConfig(server: *Server, ws: *Workspace) !void {
+    const gpa = server.gpa;
+    const root = ws.root;
+    const env = ws.env;
     if (ws.project) |*p| try ws.config.overlayProject(gpa, p);
     var title_buf: [256]u8 = undefined;
     ws.loading = server.progress.begin(server, std.fmt.bufPrint(&title_buf, "Loading project {s}", .{std.fs.path.basename(root)}) catch "Loading project", false);
@@ -246,7 +266,6 @@ pub fn start(server: *Server, root: []const u8, crash_restarts: u8) !*Workspace 
     errdefer server.busyEnd();
     try server.bg_group.concurrent(server.io, run, .{ws});
     _ = server.live_workspaces.fetchAdd(1, .monotonic);
-    return ws;
 }
 
 /// The files in the root directory whose change reconfigures the project
@@ -288,9 +307,7 @@ fn loadProjectConfig(server: *Server, root: []const u8) Allocator.Error!?Server.
         },
     };
     defer gpa.free(text);
-    const project = try Server.Config.parseProject(gpa, text);
-    server.reportConfigWarnings(path, &project);
-    return project;
+    return try Server.Config.parseProject(gpa, text);
 }
 
 /// Stops: immediately terminates maker and its child processes (an in-progress build does not
@@ -368,6 +385,7 @@ pub fn requestBuild(ws: *Workspace) void {
     };
     var round: ?Start = null;
     var replaced = false;
+    var building_changed = false;
     {
         ws.mutex.lockUncancelable(io);
         defer ws.mutex.unlock(io);
@@ -385,6 +403,7 @@ pub fn requestBuild(ws: *Workspace) void {
             defer ws.gpa.free(steps);
             if (steps.len != 0) {
                 ws.building = true;
+                building_changed = true;
                 ws.server.busyBegin();
                 // `buildTitle` writes a thread-local buffer, which stays valid after the unlock
                 round = .{ .client = client, .title = buildTitle(model, ws.config.compiler_diagnostics) };
@@ -393,6 +412,10 @@ pub fn requestBuild(ws: *Workspace) void {
                 ws.requests_sent = ws.server.build_requests.load(.acquire);
             }
         }
+    }
+    if (building_changed) {
+        health.changed(ws.server);
+        building_changed = false;
     }
     if (round) |s| {
         // The create request is written outside `mutex`: a client that stops reading must not
@@ -416,6 +439,7 @@ pub fn requestBuild(ws: *Workspace) void {
                             ws.building = false;
                             ws.rebuild = false;
                             aborted = true;
+                            building_changed = true;
                         } else {
                             ws.build_progress = progress;
                             result = ws.startBuild(client, model, steps);
@@ -425,6 +449,7 @@ pub fn requestBuild(ws: *Workspace) void {
                         ws.building = false;
                         ws.rebuild = false;
                         aborted = true;
+                        building_changed = true;
                     }
                 } else {
                     // The model is gone while a configuration is being handled: it requests a
@@ -432,6 +457,7 @@ pub fn requestBuild(ws: *Workspace) void {
                     ws.building = false;
                     ws.rebuild = false;
                     aborted = true;
+                    building_changed = true;
                 }
             };
         }
@@ -439,6 +465,7 @@ pub fn requestBuild(ws: *Workspace) void {
             switch (r) {
                 .started => {},
                 .failed => |p| {
+                    building_changed = true;
                     ws.server.progress.end(ws.server, p, "Failed to send build request");
                     ws.server.busyEnd();
                 },
@@ -448,6 +475,7 @@ pub fn requestBuild(ws: *Workspace) void {
             // When the reservation was still ours, no `run` cleanup counts this round as finished
             if (aborted) ws.server.busyEnd();
         }
+        if (building_changed) health.changed(ws.server);
         return;
     }
     if (replaced) {
@@ -575,6 +603,25 @@ pub fn isLoading(ws: *Workspace) bool {
     return !ws.load_done;
 }
 
+/// Current activity of a project instance, for the health request
+pub const Activity = enum { loading, building, idle };
+
+pub fn activity(ws: *Workspace) Activity {
+    ws.mutex.lockUncancelable(ws.server.io);
+    defer ws.mutex.unlock(ws.server.io);
+    if (!ws.load_done) return .loading;
+    return if (ws.building) .building else .idle;
+}
+
+/// Number of source files in the compile set (including the standard library and dependencies);
+/// null before it is computed
+pub fn sourceFileCount(ws: *Workspace) ?usize {
+    ws.mutex.lockUncancelable(ws.server.io);
+    defer ws.mutex.unlock(ws.server.io);
+    const set = &(ws.compile_set orelse return null);
+    return set.files.count();
+}
+
 /// The maker has read the build graph or failed to (see `configure_ended`)
 fn endConfigure(ws: *Workspace) void {
     ws.mutex.lockUncancelable(ws.server.io);
@@ -594,6 +641,7 @@ fn finishLoading(ws: *Workspace) void {
     project_set.wakeProjectWaiters(ws.server);
     indexing.requestAutoImportIndex(ws.server);
     ws.server.single.reconcile();
+    health.changed(ws.server);
 }
 
 /// Whether to publish live diagnostics: yes before the compile set is computed; afterwards for
@@ -733,7 +781,7 @@ fn run(ws: *Workspace) Io.Cancelable!void {
                 if (next > max_crash_restarts) {
                     // A failure of the maker, shown to the user: not an error of the server
                     log.warn("{s}: build system exited unexpectedly: {t} ({?t})", .{ ws.root, err, client.readError() });
-                    ws.server.showWarning("zig build keeps exiting unexpectedly, compiler diagnostics are unavailable until build.zig is saved");
+                    project_set.reportProjectProblem(ws.server, ws, .project_failed, "zig build keeps exiting unexpectedly, compiler diagnostics are unavailable until build.zig is saved", .show);
                     project_set.abandon(ws.server, ws);
                 } else {
                     log.info("{s}: build system exited unexpectedly ({t}, {?t}), restarting", .{ ws.root, err, client.readError() });
@@ -780,10 +828,11 @@ fn run(ws: *Workspace) Io.Cancelable!void {
     if (started) ws.server.busyEnd();
     if (was_building) ws.server.busyEnd();
     if (c) |cl| cl.deinit();
+    health.changed(ws.server);
     ws.release();
 }
 
-fn isStopping(ws: *Workspace) bool {
+pub fn isStopping(ws: *Workspace) bool {
     ws.mutex.lockUncancelable(ws.server.io);
     defer ws.mutex.unlock(ws.server.io);
     return ws.stopping;
@@ -802,7 +851,7 @@ fn reportConfigureExit(ws: *Workspace, client: *bsp.Client) void {
         bsp.failureSummary(output) orelse "it exited without giving a reason",
     }) catch null;
     defer if (message) |m| gpa.free(m);
-    ws.server.showWarning(message orelse "zig build cannot configure the project; compiler diagnostics are unavailable until build.zig or the build settings change");
+    project_set.reportProjectProblem(ws.server, ws, .project_failed, message orelse "zig build cannot configure the project; compiler diagnostics are unavailable until build.zig or the build settings change", .show);
     project_set.abandon(ws.server, ws);
 }
 
@@ -822,6 +871,9 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
     switch (event.*) {
         .handshake => |h| if (h.version != bsp.protocol_version) {
             log.err("{s}: build system protocol version {d} does not match supported version {d}", .{ ws.root, h.version, bsp.protocol_version });
+            var buf: [512]u8 = undefined;
+            project_set.reportProjectProblem(ws.server, ws, .project_failed, std.fmt.bufPrint(&buf, "zig build speaks build system protocol version {d}, but zig-analyzer supports version {d} for {s}; compiler diagnostics are unavailable", .{ h.version, bsp.protocol_version, ws.root }) catch
+                "zig build speaks an unsupported build system protocol version; compiler diagnostics are unavailable", .show);
             ws.stop();
             project_set.abandon(ws.server, ws);
         },
@@ -835,8 +887,8 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
                     // Cannot build without a model: end loading and stop maker, and finish with no
                     // compile result (clears earlier compiler diagnostics)
                     var buf: [512]u8 = undefined;
-                    ws.server.showWarning(std.fmt.bufPrint(&buf, "cannot read the build graph of {s} ({t}): compiler diagnostics are unavailable until build.zig is saved", .{ ws.root, err }) catch
-                        "cannot read the build graph: compiler diagnostics are unavailable until build.zig is saved");
+                    project_set.reportProjectProblem(ws.server, ws, .project_failed, std.fmt.bufPrint(&buf, "cannot read the build graph of {s} ({t}): compiler diagnostics are unavailable until build.zig is saved", .{ ws.root, err }) catch
+                        "cannot read the build graph: compiler diagnostics are unavailable until build.zig is saved", .show);
                     ws.endLoading("Failed to read the build graph");
                     ws.stop();
                     try ws.finishBuild();
@@ -852,7 +904,9 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
             {
                 if (try model.setDiagnosticsSteps(ws.gpa, ws.config.diagnostics_steps) != 0) {
                     var buf: [256]u8 = undefined;
-                    ws.server.showWarning(std.fmt.bufPrint(&buf, "some diagnostics.steps are not steps of {s}, they are ignored", .{ws.root}) catch "some diagnostics.steps are not steps of the project, they are ignored");
+                    project_set.reportProjectProblem(ws.server, ws, .diagnostics_steps, std.fmt.bufPrint(&buf, "some diagnostics.steps are not steps of {s}, they are ignored", .{ws.root}) catch "some diagnostics.steps are not steps of the project, they are ignored", .show);
+                } else {
+                    project_set.clearProjectProblem(ws.server, ws, .diagnostics_steps);
                 }
             }
             const identity = cacheIdentity(io, model.local_cache_root);
@@ -889,6 +943,8 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
             // whole build to finish
             ws.promote(.configured);
             ws.endLoading("Done");
+            project_set.clearProjectProblem(ws.server, ws, .project_failed);
+            project_set.clearProjectProblem(ws.server, ws, .build_step);
             ws.requestBuild();
         },
         .configuration_failed => |*eb| {
@@ -914,8 +970,14 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
                     else
                         try std.fmt.allocPrint(ws.gpa, "zig build cannot load {s} (build.zig.zon or a dependency may have errors), run zig build there to see why", .{ws.root});
                     defer ws.gpa.free(message);
-                    ws.server.showWarning(message);
+                    project_set.reportProjectProblem(ws.server, ws, .project_failed, message, .show);
                 }
+            }
+            if (eb.errorMessageCount() != 0) {
+                var buf: [512]u8 = undefined;
+                const message = std.fmt.bufPrint(&buf, "zig build cannot configure {s}: build.zig has errors", .{ws.root}) catch
+                    "zig build cannot configure the project: build.zig has errors";
+                project_set.reportProjectProblem(ws.server, ws, .project_failed, message, .record);
             }
             try ws.bundles.append(ws.gpa, eb.*);
             eb.* = .empty;
@@ -1034,6 +1096,7 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
                     .failed => |p| {
                         ws.server.progress.end(ws.server, p, "Failed to send build request");
                         ws.server.busyEnd();
+                        health.changed(ws.server);
                     },
                 }
                 return;
@@ -1065,6 +1128,7 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
             }
             var errors: u32 = 0;
             for (ws.bundles.items) |eb| errors += eb.errorMessageCount();
+            var silent_key: u64 = 0;
             var warning_buf: [768]u8 = undefined;
             var warning: ?[]const u8 = null;
             var buf: [256]u8 = undefined;
@@ -1094,6 +1158,7 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
                     w.print("{s}{s} failed", .{ if (w.end == 0) "" else "; ", name }) catch {};
                 };
                 const key = if (count == 0) 0 else hasher.final() | 1;
+                silent_key = key;
                 if (key != 0 and key != ws.silent_warned) {
                     var more_buf: [32]u8 = undefined;
                     const more = if (count > 1) std.fmt.bufPrint(&more_buf, " (and {d} more)", .{count - 1}) catch "" else "";
@@ -1106,7 +1171,11 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
                 end_message = if (w.end == 0) "Done" else w.buffered();
             }
             ws.server.progress.end(ws.server, progress, end_message);
-            if (warning) |message| ws.server.showWarning(message);
+            if (warning) |message| {
+                project_set.reportProjectProblem(ws.server, ws, .build_step, message, .show);
+            } else if (silent_key == 0) {
+                project_set.clearProjectProblem(ws.server, ws, .build_step);
+            }
             try ws.finishBuild();
             ws.generated_dirty = false;
             try ws.recomputeCompileSet();
@@ -1135,6 +1204,7 @@ fn handle(ws: *Workspace, event: *bsp.Event) Allocator.Error!void {
             // ending this round's busy, so a waiter for idle does not return between the rounds.
             if (again) ws.requestBuild();
             ws.server.busyEnd();
+            health.changed(ws.server);
         },
         else => {},
     }
@@ -1333,6 +1403,7 @@ fn storeResult(ws: *Workspace, target: *Workspace) Allocator.Error!void {
     // with the model and the compile set
     if (target == ws) ws.promote(.built);
     publishing.publishFiles(ws.server, affected.items, true);
+    health.changed(ws.server);
 }
 
 /// A new instance created by a restart has reached `stage`: replaces the old instance (see
@@ -1376,6 +1447,7 @@ pub fn clearResult(ws: *Workspace) void {
     ws.mutex.unlock(ws.server.io);
     defer ws.gpa.free(stale);
     publishing.publishFiles(ws.server, stale, true);
+    health.changed(ws.server);
 }
 
 fn readDisk(ctx: *anyopaque, gpa: Allocator, path: []const u8) ?[]u8 {
@@ -1434,9 +1506,12 @@ fn syntaxImports(server: *Server, ctx: *database.Db.Ctx, file: FileId) za.db.Err
 /// Computes the compile set; on encountering files that are not loaded, loads them from disk and
 /// recomputes, until nothing is missing
 pub fn recomputeCompileSet(ws: *Workspace) Allocator.Error!void {
-    ws.set_mutex.lockUncancelable(ws.server.io);
-    defer ws.set_mutex.unlock(ws.server.io);
-    try ws.recomputeLocked();
+    {
+        ws.set_mutex.lockUncancelable(ws.server.io);
+        defer ws.set_mutex.unlock(ws.server.io);
+        try ws.recomputeLocked();
+    }
+    health.changed(ws.server);
 }
 
 /// Recomputes the compile set when the imports of one of `files` (whose text has changed) differ
@@ -1445,31 +1520,38 @@ pub fn recomputeCompileSet(ws: *Workspace) Allocator.Error!void {
 /// diagnostics off never runs. Files the computation did not read cannot change the result.
 pub fn refreshImports(ws: *Workspace, files: []const FileId) Allocator.Error!void {
     const io = ws.server.io;
-    ws.set_mutex.lockUncancelable(io);
-    defer ws.set_mutex.unlock(io);
+    var recomputed = false;
     {
-        ws.mutex.lockUncancelable(io);
-        defer ws.mutex.unlock(io);
-        if (ws.stopping or ws.model == null or ws.compile_set == null) return;
-    }
-    for (files) |f| {
-        if (ws.read_imports.contains(f)) break;
-    } else return;
-    const changed = while (true) {
-        var arena: std.heap.ArenaAllocator = .init(ws.gpa);
-        defer arena.deinit();
-        // A canceled read begins again only once the pending writes have the lock (see
-        // `Db.waitPendingWrites`)
-        ws.server.db.waitPendingWrites();
-        var ctx = ws.server.db.beginRead(arena.allocator());
-        defer ctx.end();
-        break ws.importsChanged(&ctx, files) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // Interrupted by an edit: retry
-            error.Canceled => continue,
+        ws.set_mutex.lockUncancelable(io);
+        defer ws.set_mutex.unlock(io);
+        {
+            ws.mutex.lockUncancelable(io);
+            defer ws.mutex.unlock(io);
+            if (ws.stopping or ws.model == null or ws.compile_set == null) return;
+        }
+        for (files) |f| {
+            if (ws.read_imports.contains(f)) break;
+        } else return;
+        const changed = while (true) {
+            var arena: std.heap.ArenaAllocator = .init(ws.gpa);
+            defer arena.deinit();
+            // A canceled read begins again only once the pending writes have the lock (see
+            // `Db.waitPendingWrites`)
+            ws.server.db.waitPendingWrites();
+            var ctx = ws.server.db.beginRead(arena.allocator());
+            defer ctx.end();
+            break ws.importsChanged(&ctx, files) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Interrupted by an edit: retry
+                error.Canceled => continue,
+            };
         };
-    };
-    if (changed) try ws.recomputeLocked();
+        if (changed) {
+            try ws.recomputeLocked();
+            recomputed = true;
+        }
+    }
+    if (recomputed) health.changed(ws.server);
 }
 
 fn importsChanged(ws: *Workspace, ctx: *database.Db.Ctx, files: []const FileId) za.db.Error!bool {

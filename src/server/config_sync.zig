@@ -16,6 +16,7 @@ const file_changes = @import("file_changes.zig");
 const indexing = @import("indexing.zig");
 const project_set = @import("project_set.zig");
 const publishing = @import("publishing.zig");
+const health = @import("health.zig");
 
 const log = std.log.scoped(.server);
 
@@ -36,7 +37,7 @@ pub fn didChangeConfiguration(server: *Server, _: Allocator, params: types.DidCh
     }
     const fresh = Config.parse(server.gpa, params.settings) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidConfig => return server.showWarning("invalid zig-analyzer settings, keeping the previous ones"),
+        error.InvalidConfig => return health.report(server, .invalid_settings, null, "invalid zig-analyzer settings, keeping the previous ones"),
     };
     try applyConfig(server, fresh);
 }
@@ -44,7 +45,8 @@ pub fn didChangeConfiguration(server: *Server, _: Allocator, params: types.DidCh
 /// Replaces the current configuration; restarts the projects when build-related settings change
 fn applyConfig(server: *Server, fresh: Config) Allocator.Error!void {
     var new = fresh;
-    server.reportConfigWarnings("zig-analyzer settings", &new);
+    health.clear(server, .invalid_settings, null);
+    server.reportConfigWarnings("zig-analyzer settings", &new, null);
     const old = server.config.load(.acquire);
     if (old.same(&new)) {
         new.deinit(server.gpa);
@@ -76,11 +78,18 @@ fn applyConfig(server: *Server, fresh: Config) Allocator.Error!void {
     applyLogging(server, &new, log_file_changed);
     applyCacheLimits(server, &new);
     try setConfig(server, new);
+    if (log_file_changed or zig_changed or zig_paths_changed or build_changed or sub_projects_changed) health.changed(server);
     project_set.wakeProjectWaiters(server);
     if (inactive_changed or naming_changed or unused_changed or lint_changed) publishing.publishOpenFiles(server);
     if (watcher_changed) file_changes.resyncWatcher(server);
 
-    if (zig_changed and server.started) server.showWarning("zig.path takes effect after restarting zig-analyzer");
+    if (server.started) {
+        if (eqlOptionalStr(new.zig_path, server.startup_zig_path)) {
+            health.clear(server, .zig_path_changed, null);
+        } else if (zig_changed) {
+            health.report(server, .zig_path_changed, null, "zig.path takes effect after restarting zig-analyzer");
+        }
+    }
     // Before startup, the startup phase applies them with the current configuration
     if (zig_paths_changed and server.started) {
         server.busyBegin();
@@ -131,8 +140,10 @@ pub fn applyLogging(server: *Server, config: *const Config, reopen_file: bool) v
     if (!reopen_file) return;
     za.util.log.setFile(config.log_file) catch |err| {
         log.warn("cannot open log file {s}: {t}", .{ config.log_file.?, err });
-        server.showWarning("cannot open log.file, logging to stderr only");
+        health.report(server, .log_file, null, "cannot open log.file, logging to stderr only");
+        return;
     };
+    health.clear(server, .log_file, null);
 }
 
 /// Cache capacity: settings in `cache.queries` take precedence; the number of syntax trees
@@ -200,7 +211,7 @@ pub fn handleConfigResponse(server: *Server, id: []const u8, result: json.Value,
     if (section == .null) return log.info("client provided no zig-analyzer settings, keeping the current ones", .{});
     const fresh = Config.parse(server.gpa, section) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidConfig => return server.showWarning("invalid zig-analyzer settings, keeping the previous ones"),
+        error.InvalidConfig => return health.report(server, .invalid_settings, null, "invalid zig-analyzer settings, keeping the previous ones"),
     };
     try applyConfig(server, fresh);
 }

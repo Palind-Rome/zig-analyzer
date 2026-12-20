@@ -461,7 +461,7 @@ fn fetchDependencies(server: *Server, arena: Allocator, params: types.ExecuteCom
         .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(600), .clock = .awake } },
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        server.showWarning(try std.fmt.allocPrint(arena, "cannot fetch the dependencies of {s}: {s}", .{ name, switch (err) {
+        server.showWarning(.dependency, try std.fmt.allocPrint(arena, "cannot fetch the dependencies of {s}: {s}", .{ name, switch (err) {
             error.FileNotFound, error.AccessDenied, error.InvalidExe => "the zig executable cannot be run",
             error.Timeout => "zig build --fetch timed out",
             else => @errorName(err),
@@ -476,7 +476,7 @@ fn fetchDependencies(server: *Server, arena: Allocator, params: types.ExecuteCom
     };
     if (!ok) {
         log.info("{s}: zig build --fetch failed:\n{s}", .{ ws.root, result.stderr });
-        server.showWarning(try std.fmt.allocPrint(arena, "cannot fetch the dependencies of {s}: {s}", .{ name, firstErrorLine(result.stderr) orelse "zig build --fetch failed" }));
+        server.showWarning(.dependency, try std.fmt.allocPrint(arena, "cannot fetch the dependencies of {s}: {s}", .{ name, firstErrorLine(result.stderr) orelse "zig build --fetch failed" }));
         return null;
     }
     server.progress.end(server, progress, "fetched");
@@ -488,7 +488,7 @@ fn fetchDependencies(server: *Server, arena: Allocator, params: types.ExecuteCom
 
 /// Reports why a dependency hash could not be computed or applied
 fn warnFetch(server: *Server, arena: Allocator, dependency: []const u8, reason: []const u8) Allocator.Error!void {
-    server.showWarning(try std.fmt.allocPrint(arena, "cannot fetch the hash of `{s}`: {s}", .{ dependency, reason }));
+    server.showWarning(.dependency, try std.fmt.allocPrint(arena, "cannot fetch the hash of `{s}`: {s}", .{ dependency, reason }));
 }
 
 /// The hash `zig fetch` prints: its last non-empty line, when it has no whitespace or quote
@@ -534,7 +534,7 @@ fn errorLine(stderr: []const u8) ?[]const u8 {
 pub fn applyEditResponse(server: *Server, result: json.Value, failed: bool) void {
     if (failed) {
         log.warn("the client rejected workspace/applyEdit", .{});
-        server.showWarning("cannot apply the dependency hash: the client rejected the edit");
+        server.showWarning(.dependency, "cannot apply the dependency hash: the client rejected the edit");
         return;
     }
     if (result != .object) return;
@@ -545,7 +545,7 @@ pub fn applyEditResponse(server: *Server, result: json.Value, failed: bool) void
         else => "the client did not apply the edit",
     } else "the client did not apply the edit";
     var buf: [1024]u8 = undefined;
-    server.showWarning(std.fmt.bufPrint(&buf, "cannot apply the dependency hash: {s}", .{reason}) catch "cannot apply the dependency hash");
+    server.showWarning(.dependency, std.fmt.bufPrint(&buf, "cannot apply the dependency hash: {s}", .{reason}) catch "cannot apply the dependency hash");
 }
 
 /// Renames a name that violates the naming conventions to the suggested spelling. Returns only

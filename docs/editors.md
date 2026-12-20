@@ -400,13 +400,28 @@ Any LSP client can run the server; no client-side extension is required. The cli
   supports them, answer `workspace/configuration` for section `zig-analyzer` and send
   `workspace/didChangeConfiguration`.
 
-The server implements the custom requests `zig-analyzer/status`, `zig-analyzer/fileStatus`,
-`zig-analyzer/packages`, `zig-analyzer/syntaxTree`, `zig-analyzer/moduleGraph`,
-`zig-analyzer/reloadWorkspace`, and `zig-analyzer/waitIdle` (used by tests). It also implements
-`workspace/executeCommand`, but only for `zig-analyzer/fetchDependencyHash` (requiring client
-support for `workspace.applyEdit`) and `zig-analyzer/fetchDependencies`. The custom requests above
-are not in the `executeCommand` command list, so a client that can only trigger requests through
-commands still cannot expose the status and debug views.
+The server implements the custom requests `zig-analyzer/status`, `zig-analyzer/health`,
+`zig-analyzer/fileStatus`, `zig-analyzer/packages`, `zig-analyzer/syntaxTree`,
+`zig-analyzer/moduleGraph`, `zig-analyzer/reloadWorkspace`, and `zig-analyzer/waitIdle` (used by
+tests). It also implements `workspace/executeCommand`, but only for
+`zig-analyzer/fetchDependencyHash` (requiring client support for `workspace.applyEdit`) and
+`zig-analyzer/fetchDependencies`. The custom requests above are not in the `executeCommand`
+command list, so a client that can only trigger requests through commands still cannot expose the
+status and debug views.
+
+The raw `zig-analyzer/health` request is the user-facing status for clients that can send custom
+requests; the dedicated editor integrations do not expose an editor command for it yet. It does
+not wait for projects to finish loading.
+It reports the server version and the zig version it was built with, the zig executable and version
+(and why `zig env` failed, when it did), whether the zig version is supported, every workspace and
+project root with its state (loading, loaded, building, failed with the reason, not loaded,
+disabled, or without `build.zig`), the problems that currently hold (invalid settings, `zig` or
+`zig env` problems, project configuration failures, diagnostics steps that do not exist, and build
+steps that failed without reporting errors), the recent warnings even after they no longer apply,
+and a plain-text `report` to paste into an issue (the home directory is written as `~`).
+`zig-analyzer/healthChanged` notifies clients that opted in with
+`"experimental": { "zig-analyzer/healthChanged": true }` in the `initialize` capabilities: it
+carries no payload, so request `zig-analyzer/health` for the new state.
 
 ## Troubleshooting
 
@@ -418,9 +433,11 @@ commands still cannot expose the status and debug views.
   ```
 
 - **No project diagnostics.** Check the Zig version (`zig version`); 0.17.0 and 0.17.1 are the
-  supported versions for projects with `build.zig`. In the dedicated integrations,
-  `zig-analyzer/status` and `zig-analyzer/fileStatus` show what the server knows about the root
-  and the file.
+  supported versions for projects with `build.zig`. Clients that can send custom requests can
+  call `zig-analyzer/health`, which reports the project state with the failure reason, the current
+  problems, the recent warnings, and a report to paste into an issue. In the dedicated
+  integrations, `zig-analyzer/status` and `zig-analyzer/fileStatus` show performance statistics and
+  what the server knows about the root and the file.
 - **The wrong directory became the root.** A case-insensitive file system can match
   `std/Build.zig` for a `build.zig` path pattern. Configure the client's root markers by exact
   entry name (as in the Neovim example) and reopen the file.
