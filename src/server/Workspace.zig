@@ -214,6 +214,12 @@ const generated_recompute_cost_factor = 4;
 /// reference owned by the caller; the caller sets `placed` once it has decided where the instance
 /// goes.
 pub fn start(server: *Server, root: []const u8, crash_restarts: u8) !*Workspace {
+    return startWithOwner(server, root, crash_restarts, null);
+}
+
+/// Like `start`; `owner` is the instance a restart replaces (null for the first start), used to
+/// discard settings updates of a start that became obsolete before placement.
+pub fn startWithOwner(server: *Server, root: []const u8, crash_restarts: u8, owner: ?*Workspace) !*Workspace {
     const gpa = server.gpa;
     const env = project_set.zigEnv(server) orelse return error.ZigNotFound;
     const ws = try gpa.create(Workspace);
@@ -235,6 +241,19 @@ pub fn start(server: *Server, root: []const u8, crash_restarts: u8) !*Workspace 
     errdefer ws.config.deinit(gpa);
     ws.project = try loadProjectConfig(server, root);
     errdefer if (ws.project) |*p| p.deinit(gpa);
+    startAfterConfig(server, ws) catch |err| {
+        project_set.reconcileFailedStartSettings(server, ws, owner);
+        return err;
+    };
+    return ws;
+}
+
+/// Starts the maker and the background task of `ws` after its configuration was loaded; the
+/// project configuration is still alive if this fails, so settings warnings can be reconciled.
+fn startAfterConfig(server: *Server, ws: *Workspace) !void {
+    const gpa = server.gpa;
+    const root = ws.root;
+    const env = ws.env;
     if (ws.project) |*p| try ws.config.overlayProject(gpa, p);
     var title_buf: [256]u8 = undefined;
     ws.loading = server.progress.begin(server, std.fmt.bufPrint(&title_buf, "Loading project {s}", .{std.fs.path.basename(root)}) catch "Loading project", false);
@@ -247,7 +266,6 @@ pub fn start(server: *Server, root: []const u8, crash_restarts: u8) !*Workspace 
     errdefer server.busyEnd();
     try server.bg_group.concurrent(server.io, run, .{ws});
     _ = server.live_workspaces.fetchAdd(1, .monotonic);
-    return ws;
 }
 
 /// The files in the root directory whose change reconfigures the project
