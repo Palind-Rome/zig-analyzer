@@ -986,7 +986,7 @@ pub fn reportProjectProblem(server: *Server, ws: *Workspace, kind: health.Kind, 
     {
         server.workspaces_mutex.lockUncancelable(server.io);
         defer server.workspaces_mutex.unlock(server.io);
-        if (!isCurrentLocked(server, ws)) return;
+        if (!isCurrentLocked(server, ws) or ws.isStopping()) return;
         changed = health.setQuiet(server, kind, ws.root, message);
         if (mode != .silent) changed = health.recordWarningQuiet(server, kind.source(), message) or changed;
     }
@@ -1000,7 +1000,7 @@ pub fn clearProjectProblem(server: *Server, ws: *Workspace, kind: health.Kind) v
     {
         server.workspaces_mutex.lockUncancelable(server.io);
         defer server.workspaces_mutex.unlock(server.io);
-        if (!isCurrentLocked(server, ws)) return;
+        if (!isCurrentLocked(server, ws) or ws.isStopping()) return;
         changed = health.clearQuiet(server, kind, ws.root);
     }
     if (changed) health.changed(server);
@@ -1410,4 +1410,39 @@ test "reportStartFailure: ignored while build system integration is disabled" {
     try std.testing.expect(!isProjectActive(&server, root));
     reportStartFailure(&server, root, error.FileNotFound, null);
     try std.testing.expectEqual(0, try problemCount(&server));
+}
+
+test "clearProjectProblem: a stopped owner cannot clear a replacement's start failure" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer: transport.Writer = undefined;
+    var server: Server = undefined;
+    try testServer(&server, &out, &writer);
+    defer server.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.zig", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const root_uri = try uri.fromPath(gpa, root);
+    defer gpa.free(root_uri);
+    try addRoot(&server, root_uri);
+    reportStartFailure(&server, root, error.FileNotFound, null);
+    try std.testing.expectEqual(1, try problemCount(&server));
+
+    // A handler of the stopped instance that was being replaced must not clear the failure
+    const ws = try gpa.create(Workspace);
+    ws.* = .{
+        .server = &server,
+        .gpa = gpa,
+        .root = try gpa.dupe(u8, root),
+        .env = undefined,
+        .config = .{},
+        .stopping = true,
+        .refs = .init(1),
+    };
+    try server.workspaces.append(gpa, ws);
+    clearProjectProblem(&server, ws, .project_failed);
+    try std.testing.expectEqual(1, try problemCount(&server));
 }

@@ -820,7 +820,7 @@ fn run(ws: *Workspace) Io.Cancelable!void {
     ws.release();
 }
 
-fn isStopping(ws: *Workspace) bool {
+pub fn isStopping(ws: *Workspace) bool {
     ws.mutex.lockUncancelable(ws.server.io);
     defer ws.mutex.unlock(ws.server.io);
     return ws.stopping;
