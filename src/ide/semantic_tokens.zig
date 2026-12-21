@@ -267,6 +267,12 @@ const Builder = struct {
         if (dependsOnType(c) and !seed.wanted(b.r.ctx.db.env.ip, tv)) {
             return try b.valueClass(tv, c.type, c.mods);
         }
+        // A function in a generic container is generic in an instance whose parameter or return
+        // types become comptime-only (`List(type).append`). A function generic in its declaration
+        // is generic in every instance, so the concrete type only adds modifiers.
+        if ((c.type == .function or c.type == .method) and !seed.wanted(b.r.ctx.db.env.ip, tv)) {
+            return .{ .type = c.type, .mods = c.mods | try b.fnMods(tv.ty) };
+        }
         return c;
     }
 

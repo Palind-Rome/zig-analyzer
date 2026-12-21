@@ -1445,6 +1445,16 @@ test "semantic tokens mark generic functions as the compiler does and functions 
         \\    }
         \\};
         \\const alias = GenericType;
+        \\fn Items(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        fn make(self: Self, x: T) void {
+        \\            _ = .{ self, x };
+        \\        }
+        \\    };
+        \\}
+        \\const annotated: *const fn () type = &Make;
+        \\const inferred = &Make;
         \\fn run() void {
         \\    _ = plain(1);
         \\    const T = GenericType(123);
@@ -1461,6 +1471,12 @@ test "semantic tokens mark generic functions as the compiler does and functions 
         \\    _ = alias(1);
         \\    const local = GenericType;
         \\    _ = local(2);
+        \\    const types: Items(type) = .{};
+        \\    types.make(u8);
+        \\    const ints: Items(u8) = .{};
+        \\    ints.make(1);
+        \\    _ = annotated();
+        \\    _ = inferred();
         \\}
     ;
     var w: World = undefined;
@@ -1496,6 +1512,15 @@ test "semantic tokens mark generic functions as the compiler does and functions 
         .{ .needle = "alias(1", .ty = .function, .mods = M.readonly | TF },
         .{ .needle = "local =", .ty = .function, .mods = D | M.readonly | TF },
         .{ .needle = "local(2", .ty = .function, .mods = M.readonly | TF },
+        // An instance with a comptime-only parameter type is generic
+        .{ .needle = "make(self", .ty = .method, .mods = D },
+        .{ .needle = "make(u8", .ty = .method, .mods = G },
+        .{ .needle = "make(1", .ty = .method },
+        // A pointer to a function has the traits of the function
+        .{ .needle = "annotated:", .ty = .function, .mods = D | M.readonly | TF },
+        .{ .needle = "annotated()", .ty = .function, .mods = M.readonly | TF },
+        .{ .needle = "inferred =", .ty = .function, .mods = D | M.readonly | TF },
+        .{ .needle = "inferred()", .ty = .function, .mods = M.readonly | TF },
     };
     try check(try tokens(&w, file, text, .utf16, null), text, .utf16, &cases);
     try check(try tokensWith(&w, file, text, .utf16, null, .{ .partial = true }), text, .utf16, &cases);
