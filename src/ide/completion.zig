@@ -2986,35 +2986,74 @@ fn expressionEndMissingSemicolon(path: []const SyntaxNode) bool {
     if ((lastChildNode(parent) orelse return false).offset != name.offset) return false;
     return switch (parent.kind()) {
         .var_decl => tokensBefore(parent, name).equal and parent.childToken(.semicolon) == null,
-        .return_expr => path.len >= 3 and statementEndMissingSemicolon(path, path.len - 3),
-        .assign_expr => tokensBefore(parent, name).equal and path.len >= 3 and statementEndMissingSemicolon(path, path.len - 3),
+        .return_expr => path.len >= 3 and statementEndMissingSemicolon(path, path.len - 2),
+        .assign_expr => tokensBefore(parent, name).equal and path.len >= 3 and statementEndMissingSemicolon(path, path.len - 2),
         else => false,
     };
 }
 
-/// Whether `path[index]` owns an expression ended by a `;` that is missing. In an unbraced
+/// Whether the expression at `path[index]` ends a statement whose `;` is missing. In an unbraced
 /// control-flow body, an `else` takes the place of the semicolon.
 fn statementEndMissingSemicolon(path: []const SyntaxNode, index: usize) bool {
-    const stmt = path[index];
-    if (stmt.childToken(.semicolon) != null) return false;
+    const expr = path[index];
+    const stmt = path[index - 1];
     return switch (stmt.kind()) {
-        .expr_stmt, .comptime_stmt, .defer_stmt, .errdefer_stmt, .nosuspend_stmt, .suspend_stmt => true,
-        .if_expr, .while_expr, .for_expr => stmt.childNode(.else_clause) == null and controlFlowIsStatement(path, index),
-        else => false,
-    };
-}
-
-/// Whether the control-flow node at `path[index]` is a statement rather than a nested expression
-fn controlFlowIsStatement(path: []const SyntaxNode, index: usize) bool {
-    if (index == 0) return false;
-    return switch (path[index - 1].kind()) {
-        .block => true,
-        .else_clause => index >= 2 and switch (path[index - 2].kind()) {
-            .if_expr, .while_expr, .for_expr => controlFlowIsStatement(path, index - 2),
-            else => false,
+        .expr_stmt, .comptime_stmt, .defer_stmt, .errdefer_stmt, .nosuspend_stmt, .suspend_stmt => stmt.childToken(.semicolon) == null,
+        .if_expr, .while_expr, .for_expr => isControlBody(stmt, expr) and controlEndMissingSemicolon(path, index - 1, expr.range().end),
+        .else_clause => blk: {
+            if (index < 2) break :blk false;
+            const control = path[index - 2];
+            break :blk switch (control.kind()) {
+                .if_expr, .while_expr, .for_expr => controlEndMissingSemicolon(path, index - 2, expr.range().end),
+                else => false,
+            };
         },
         else => false,
     };
+}
+
+/// Whether `child` is the unbraced body of `control`, rather than its condition or inputs
+fn isControlBody(control: SyntaxNode, child: SyntaxNode) bool {
+    return switch (control.kind()) {
+        .if_expr, .while_expr => if (control.childToken(.r_paren)) |rp| child.offset > rp.offset else false,
+        .for_expr => if (control.childNode(.for_inputs)) |inputs| child.offset >= inputs.range().end else false,
+        else => false,
+    };
+}
+
+/// Whether the control-flow node at `path[index]` is inside a statement that ends at
+/// `expression_end` and whose `;` is missing, walking out through nested control-flow bodies,
+/// `else` branches, and `comptime` expressions
+fn controlEndMissingSemicolon(path: []const SyntaxNode, index: usize, expression_end: u32) bool {
+    var i = index;
+    while (i > 0) {
+        const node = path[i];
+        if (node.childToken(.semicolon) != null) return false;
+        if (node.childNode(.else_clause)) |else_clause| {
+            if (else_clause.range().start >= expression_end) return false;
+        }
+        if (node.range().end != expression_end) return false;
+        const child = node;
+        const parent = path[i - 1];
+        switch (parent.kind()) {
+            .block => return true,
+            .expr_stmt, .comptime_stmt, .defer_stmt, .errdefer_stmt, .nosuspend_stmt, .suspend_stmt => return parent.childToken(.semicolon) == null,
+            .if_expr, .while_expr, .for_expr => {
+                if (!isControlBody(parent, child)) return false;
+                i -= 1;
+            },
+            .else_clause => {
+                if (i < 2) return false;
+                switch (path[i - 2].kind()) {
+                    .if_expr, .while_expr, .for_expr => i -= 2,
+                    else => return false,
+                }
+            },
+            .comptime_expr => i -= 1,
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// Whether the last node in `path` ends the return type of an `fn_decl` that already has a body
