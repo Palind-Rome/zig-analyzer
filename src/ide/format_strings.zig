@@ -3,7 +3,8 @@
 //!
 //! A format parameter is the comptime parameter of `std.Io.Writer.print`, or a comptime parameter
 //! that a function passes to a format parameter of the function it calls, by itself or as an
-//! operand of `++` (`std.debug.print`, `std.log.info`, `std.fmt.allocPrint`, and wrappers written
+//! operand of `++`, directly or through local constants (`const line = fmt ++ "\n";`)
+//! (`std.debug.print`, `std.log.info`, `std.fmt.allocPrint`, and wrappers written
 //! the same way). A string literal is a format string when it is such an argument at a call:
 //! the literal itself, or an operand of `++`. A string that reaches a call only through a
 //! declaration (`const f = "{d}"; print(f, ...)`) is not marked.
@@ -78,7 +79,7 @@ fn formatParams(r: *Resolver, key: database.hir.OwnerKey) resolve.Error!u32 {
 }
 
 /// The parameters of the function (member `item`) that the argument `e` consists of: a parameter
-/// name, or operands of `++`
+/// name, operands of `++`, or the initializer of a local constant
 fn forwardedParams(r: *Resolver, file: FileId, item: u32, body: *const Body, e: Body.ExprId) resolve.Error!u32 {
     switch (body.expr(e)) {
         .name_ref => |name| {
@@ -89,7 +90,10 @@ fn forwardedParams(r: *Resolver, file: FileId, item: u32, body: *const Body, e: 
             };
             if (local.file != file or local.item != item) return 0;
             for (body.params, 0..) |p, i| if (p == local.binding) return bit(i);
-            return 0;
+            const binding = body.binding(local.binding);
+            // A constant's initializer comes before it, so following initializers ends
+            if (binding.kind != .local_const) return 0;
+            return forwardedParams(r, file, item, body, binding.init orelse return 0);
         },
         .binary => |bin| {
             if (bin.op != .plus_plus) return 0;

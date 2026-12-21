@@ -1510,6 +1510,11 @@ test "semantic tokens mark placeholders and doubled braces in strings that reach
         \\fn wrap(comptime f: []const u8, args: anytype) void {
         \\    std.debug.print(f, args);
         \\}
+        \\fn line(comptime f: []const u8, args: anytype) void {
+        \\    const with_prefix = "> " ++ f;
+        \\    const full = with_prefix ++ "\n";
+        \\    std.debug.print(full, args);
+        \\}
         \\fn countdown(comptime f: []const u8, n: u32) void {
         \\    if (n > 0) countdown(f, n - 1) else wrap(f, .{n});
         \\}
@@ -1529,6 +1534,7 @@ test "semantic tokens mark placeholders and doubled braces in strings that reach
         \\        \\multi {d}
         \\    , .{1});
         \\    countdown("count {d}", 2);
+        \\    line("line {d}", .{1});
         \\    std.debug.notFormat("not {d}");
         \\    print("local {d}");
         \\    const s = "decl {d}";
@@ -1586,6 +1592,7 @@ test "semantic tokens mark placeholders and doubled braces in strings that reach
         .{ .needle = "{any:>4}", .ty = .string, .mods = P, .len = 8 },
         .{ .needle = "{d}\n", .ty = .string, .mods = P, .len = 3 },
         .{ .needle = "{d}\", 2", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{d}\", .{1});\n    std.debug.notFormat", .ty = .string, .mods = P, .len = 3 },
     };
     const full = try tokens(&w, file, text, .utf16, null);
     try check(full, text, .utf16, &cases);
