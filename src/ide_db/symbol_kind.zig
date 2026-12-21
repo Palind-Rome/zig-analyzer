@@ -100,7 +100,8 @@ pub fn ofValue(r: *Resolver, tv: InternPool.TypedValue, fallback: Kind) resolve.
     };
 }
 
-/// Properties of a function type `ty` beyond its kind; none for other types
+/// Properties of a function type `ty`, or of the function a pointer type `ty` points to, beyond its
+/// kind; none for other types
 pub const FnTraits = struct {
     /// Generic as in the compiler (`@typeInfo(F).@"fn".is_generic`): has comptime parameters, or
     /// parameter or return types that are generic or comptime-only. A type that is not fully known
@@ -111,7 +112,13 @@ pub const FnTraits = struct {
 };
 
 pub fn fnTraits(r: *Resolver, ty: InternPool.Index) resolve.Error!FnTraits {
-    const f = switch (r.ctx.db.env.ip.key(ty)) {
+    const ip = r.ctx.db.env.ip;
+    // As in `ofValue`, a pointer to a function is a function
+    const fn_ty = switch (ip.key(ty)) {
+        .ptr_type => |p| p.child,
+        else => ty,
+    };
+    const f = switch (ip.key(fn_ty)) {
         .fn_type => |f| f,
         else => return .{},
     };
