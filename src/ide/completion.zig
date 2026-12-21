@@ -428,7 +428,7 @@ fn completeVisible(r: *Resolver, file: FileId, offset: u32, cursor_owner: *impor
     }
     if (paths_only) return .{ .context = .ignored };
 
-    cursor_owner.* = .{ .known = try r.ownerAt(file, offset, true) orelse try protoOwner(r, file, offset) };
+    cursor_owner.* = .{ .known = try r.ownerAt(file, offset, true) orelse try trailingOwner(r, file, offset) };
     const item = cursor_owner.known orelse return .{};
     const node = try r.itemNode(file, item) orelse return .{};
     const b = try r.body(file, item);
@@ -630,11 +630,21 @@ fn protoScope(b: *const Body, node: SyntaxNode, offset: u32) ?Body.ScopeId {
     return null;
 }
 
-/// A function with no body yet, at whose return type the cursor is (`fn f(comptime T: type) |`):
-/// the cursor is past the end of its node
-fn protoOwner(r: *Resolver, file: FileId, offset: u32) resolve.Error!?u32 {
+/// A function with no body yet, at whose return type the cursor is (`fn f(comptime T: type) |`),
+/// or a `const`/`var` declaration with no initializer yet (`const S = |`): the cursor is past the
+/// end of its node
+fn trailingOwner(r: *Resolver, file: FileId, offset: u32) resolve.Error!?u32 {
     const root = (try r.ctx.get(database.syntax.ParseFile, file)).rootNode();
     const prev = tokenBefore(root, offset) orelse return null;
+    if (prev.kind == .equal) {
+        const item = try r.ownerAt(file, prev.offset, false) orelse return null;
+        const kind = (try r.itemTree(file)).items[item].kind;
+        if (kind != .@"const" and kind != .@"var") return null;
+        const node = try r.itemNode(file, item) orelse return null;
+        if (node.kind() != .var_decl or node.childToken(.semicolon) != null) return null;
+        const eq = node.childToken(.equal) orelse return null;
+        return if (eq.offset == prev.offset and (ast.VarDecl{ .syntax = node }).initExpr() == null) item else null;
+    }
     if (prev.kind != .r_paren and prev.kind != .bang) return null;
     const item = try r.ownerAt(file, prev.offset, false) orelse return null;
     if ((try r.itemTree(file)).items[item].kind != .@"fn") return null;
@@ -2794,6 +2804,12 @@ const SyntaxAt = struct {
     /// at this position
     scope: bool = false,
     keywords: Keywords = .none,
+    /// The word ends a `var_decl` initializer, `return` expression, or assignment right-hand side
+    /// whose owning declaration or statement has no `;`
+    expression_end_missing_semicolon: bool = false,
+    /// The next non-trivia token is `(` or a `{` other than the body of an enclosing `fn_decl`
+    /// whose return type ends at the cursor
+    followed_by_brace_or_paren: bool = false,
 
     const Keywords = union(enum) {
         none,
@@ -2951,8 +2967,113 @@ fn syntaxAt(r: *Resolver, file: FileId, text: []const u8, root: SyntaxNode, item
         .test_decl, .error_node => .{},
         else => .{ .scope = true, .keywords = .{ .expression = jumps } },
     };
+    result.expression_end_missing_semicolon = expressionEndMissingSemicolon(path);
+    result.followed_by_brace_or_paren = switch (nextTokenKind(root, pos.end) orelse .eof) {
+        .l_paren => true,
+        .l_brace => !isFnDeclReturnTypeEnd(path),
+        else => false,
+    };
     if (closed_escaped) result.keywords = .none;
     return result;
+}
+
+/// Whether the last node in `path` ends a `var_decl` initializer, `return` expression, or
+/// assignment right-hand side whose owning declaration or statement has no `;`
+fn expressionEndMissingSemicolon(path: []const SyntaxNode) bool {
+    if (path.len < 2) return false;
+    const name = path[path.len - 1];
+    const parent = path[path.len - 2];
+    if ((lastChildNode(parent) orelse return false).offset != name.offset) return false;
+    return switch (parent.kind()) {
+        .var_decl => tokensBefore(parent, name).equal and parent.childToken(.semicolon) == null,
+        .return_expr => path.len >= 3 and statementEndMissingSemicolon(path, path.len - 2),
+        .assign_expr => tokensBefore(parent, name).equal and path.len >= 3 and statementEndMissingSemicolon(path, path.len - 2),
+        else => false,
+    };
+}
+
+/// Whether the expression at `path[index]` ends a statement whose `;` is missing. In an unbraced
+/// control-flow body, an `else` takes the place of the semicolon.
+fn statementEndMissingSemicolon(path: []const SyntaxNode, index: usize) bool {
+    const expr = path[index];
+    const stmt = path[index - 1];
+    return switch (stmt.kind()) {
+        .expr_stmt, .comptime_stmt, .defer_stmt, .errdefer_stmt, .nosuspend_stmt, .suspend_stmt => stmt.childToken(.semicolon) == null,
+        .if_expr, .while_expr, .for_expr => isControlBody(stmt, expr) and controlEndMissingSemicolon(path, index - 1, expr.range().end),
+        .comptime_expr => controlEndMissingSemicolon(path, index - 1, expr.range().end),
+        .else_clause => blk: {
+            if (index < 2) break :blk false;
+            const control = path[index - 2];
+            break :blk switch (control.kind()) {
+                .if_expr, .while_expr, .for_expr => controlEndMissingSemicolon(path, index - 2, expr.range().end),
+                else => false,
+            };
+        },
+        else => false,
+    };
+}
+
+/// Whether `child` is the unbraced body of `control`, rather than its condition or inputs
+fn isControlBody(control: SyntaxNode, child: SyntaxNode) bool {
+    return switch (control.kind()) {
+        .if_expr, .while_expr => if (control.childToken(.r_paren)) |rp| child.offset > rp.offset else false,
+        .for_expr => if (control.childNode(.for_inputs)) |inputs| child.offset >= inputs.range().end else false,
+        else => false,
+    };
+}
+
+/// Whether the control-flow or `comptime` node at `path[index]` is inside a statement or
+/// declaration that ends at `expression_end` and whose `;` is missing, walking out through nested
+/// control-flow bodies, `else` branches, `comptime` expressions, assignments, and `return` operands
+fn controlEndMissingSemicolon(path: []const SyntaxNode, index: usize, expression_end: u32) bool {
+    var i = index;
+    while (i > 0) {
+        const node = path[i];
+        if (node.childToken(.semicolon) != null) return false;
+        if (node.childNode(.else_clause)) |else_clause| {
+            if (else_clause.range().start >= expression_end) return false;
+        }
+        if (node.range().end != expression_end) return false;
+        const child = node;
+        const parent = path[i - 1];
+        switch (parent.kind()) {
+            .block => return true,
+            .expr_stmt, .comptime_stmt, .defer_stmt, .errdefer_stmt, .nosuspend_stmt, .suspend_stmt => return parent.childToken(.semicolon) == null,
+            .if_expr, .while_expr, .for_expr => {
+                if (!isControlBody(parent, child)) return false;
+                i -= 1;
+            },
+            .else_clause => {
+                if (i < 2) return false;
+                switch (path[i - 2].kind()) {
+                    .if_expr, .while_expr, .for_expr => i -= 2,
+                    else => return false,
+                }
+            },
+            .comptime_expr, .assign_expr, .return_expr => i -= 1,
+            .var_decl => return parent.childToken(.semicolon) == null,
+            else => return false,
+        }
+    }
+    return false;
+}
+
+/// Whether the last node in `path` ends the return type of an `fn_decl` that already has a body
+fn isFnDeclReturnTypeEnd(path: []const SyntaxNode) bool {
+    var i = path.len - 1;
+    while (i > 0) {
+        const p = path[i - 1];
+        if ((lastChildNode(p) orelse return false).offset != path[i].offset) return false;
+        switch (p.kind()) {
+            .optional_type, .error_union_type, .ptr_type, .slice_type, .array_type => i -= 1,
+            .fn_proto => {
+                if (i >= 2 and path[i - 2].kind() == .fn_decl) return path[i - 2].childNode(.block) != null;
+                i -= 1;
+            },
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// Whether `container` is a `struct` (not a file, enum, union, or opaque) with no named fields
@@ -4096,7 +4217,16 @@ fn addKeywordSnippets(r: *Resolver, file: FileId, text: []const u8, offset: u32,
                 try addSnippet(r.arena, items, "format", format[skip..], range);
             }
         },
-        .other => {},
+        .other => {
+            if (visible.syntax.followed_by_brace_or_paren) return;
+            for (items.items) |it| {
+                if (it.kind == .keyword and std.mem.eql(u8, it.label, "struct")) {
+                    const snippet = if (visible.syntax.expression_end_missing_semicolon) "struct {$0};" else "struct {$0}";
+                    try addSnippet(r.arena, items, "struct", snippet, range);
+                    break;
+                }
+            }
+        },
     }
 }
 

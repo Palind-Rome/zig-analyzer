@@ -1792,8 +1792,9 @@ test "function completions carry no signature in the list and resolve to the sig
 }
 
 /// Initializes with `capabilities` and `options`, then completes at `_ = ad|;`: `add` inserts the
-/// snippet `snippet`; when null, no completion item is a snippet
-fn expectAddCompletion(capabilities: anytype, options: anytype, snippet: ?[]const u8) !void {
+/// snippet `snippet`; when null, `add` is not a snippet, and when `other_snippets` is false, no
+/// completion item is a snippet
+fn expectAddCompletion(capabilities: anytype, options: anytype, snippet: ?[]const u8, other_snippets: bool) !void {
     const Harness = @import("test_harness.zig").Harness;
     const Empty = struct {};
     var h: Harness = undefined;
@@ -1826,12 +1827,19 @@ fn expectAddCompletion(capabilities: anytype, options: anytype, snippet: ?[]cons
         const range = edit.get("range").?.object;
         try testing.expectEqual(8, range.get("start").?.object.get("character").?.integer);
         try testing.expectEqual(10, range.get("end").?.object.get("character").?.integer);
-    } else for (items) |it| {
-        try testing.expect(it.object.get("insertTextFormat") == null);
-        try testing.expect(it.object.get("kind").?.integer != 15);
-        if (it.object.get("textEdit")) |edit| {
-            try testing.expectEqualStrings(it.object.get("label").?.string, edit.object.get("newText").?.string);
+    } else {
+        try testing.expect(item.object.get("insertTextFormat") == null);
+        try testing.expect(item.object.get("kind").?.integer != 15);
+        if (item.object.get("textEdit")) |edit| {
+            try testing.expectEqualStrings(item.object.get("label").?.string, edit.object.get("newText").?.string);
         }
+        if (!other_snippets) for (items) |it| {
+            try testing.expect(it.object.get("insertTextFormat") == null);
+            try testing.expect(it.object.get("kind").?.integer != 15);
+            if (it.object.get("textEdit")) |edit| {
+                try testing.expectEqualStrings(it.object.get("label").?.string, edit.object.get("newText").?.string);
+            }
+        };
     }
 
     _ = try h.request("shutdown", {});
@@ -1841,13 +1849,13 @@ fn expectAddCompletion(capabilities: anytype, options: anytype, snippet: ?[]cons
 test "function completions insert calls with placeholders only for clients that support snippets" {
     const Empty = struct {};
     const snippet_client = .{ .textDocument = .{ .completion = .{ .completionItem = .{ .snippetSupport = true } } } };
-    try expectAddCompletion(snippet_client, Empty{}, "add(${1:a}, ${2:b})");
-    try expectAddCompletion(Empty{}, Empty{}, null);
-    try expectAddCompletion(.{ .textDocument = .{ .completion = .{ .completionItem = .{ .snippetSupport = false } } } }, Empty{}, null);
-    try expectAddCompletion(snippet_client, .{ .completion = .{ .snippets = false } }, "add(${1:a}, ${2:b})");
-    try expectAddCompletion(snippet_client, .{ .completion = .{ .argument_placeholders = false } }, "add($1)");
-    try expectAddCompletion(snippet_client, .{ .completion = .{ .call_snippets = false } }, null);
-    try expectAddCompletion(snippet_client, .{ .completion = .{ .snippets = false, .call_snippets = false } }, null);
+    try expectAddCompletion(snippet_client, Empty{}, "add(${1:a}, ${2:b})", true);
+    try expectAddCompletion(Empty{}, Empty{}, null, false);
+    try expectAddCompletion(.{ .textDocument = .{ .completion = .{ .completionItem = .{ .snippetSupport = false } } } }, Empty{}, null, false);
+    try expectAddCompletion(snippet_client, .{ .completion = .{ .snippets = false } }, "add(${1:a}, ${2:b})", false);
+    try expectAddCompletion(snippet_client, .{ .completion = .{ .argument_placeholders = false } }, "add($1)", true);
+    try expectAddCompletion(snippet_client, .{ .completion = .{ .call_snippets = false } }, null, true);
+    try expectAddCompletion(snippet_client, .{ .completion = .{ .snippets = false, .call_snippets = false } }, null, false);
 }
 
 test "completion.snippets and completion.call_snippets are independent" {
@@ -1901,6 +1909,81 @@ test "completion.snippets and completion.call_snippets are independent" {
         } else {
             try testing.expect(if_item.object.get("insertTextFormat") == null);
             try testing.expect(if_item.object.get("kind").?.integer != 15);
+        }
+        _ = try h.request("shutdown", {});
+        try h.notify("exit", {});
+    }
+}
+
+test "struct keyword snippet adapts to semicolon and respects completion.snippets" {
+    const Harness = @import("test_harness.zig").Harness;
+    const Empty = struct {};
+    const cases = [_]struct {
+        text: []const u8,
+        snippets: bool,
+        expected_kind: i64,
+        expected_text: ?[]const u8,
+        expected_detail: ?[]const u8,
+    }{
+        .{
+            .text = "const S = str",
+            .snippets = true,
+            .expected_kind = 15,
+            .expected_text = "struct {$0};",
+            .expected_detail = "struct {};",
+        },
+        .{
+            .text = "const S = str;",
+            .snippets = true,
+            .expected_kind = 15,
+            .expected_text = "struct {$0}",
+            .expected_detail = "struct {}",
+        },
+        .{
+            .text = "const S = str",
+            .snippets = false,
+            .expected_kind = 14,
+            .expected_text = null,
+            .expected_detail = null,
+        },
+    };
+    for (cases, 0..) |c, i| {
+        var h: Harness = undefined;
+        try h.start();
+        defer h.finish();
+        _ = try h.request("initialize", .{
+            .capabilities = .{ .textDocument = .{ .completion = .{ .completionItem = .{ .snippetSupport = true } } } },
+            .initializationOptions = .{ .completion = .{ .snippets = c.snippets } },
+        });
+        try h.notify("initialized", Empty{});
+        const uri = try std.fmt.allocPrint(testing.allocator, "untitled:struct-snippet-{d}.zig", .{i});
+        defer testing.allocator.free(uri);
+        try h.notify("textDocument/didOpen", .{ .textDocument = .{ .uri = uri, .languageId = "zig", .version = 1, .text = c.text } });
+        _ = try h.request("zig-analyzer/waitIdle", {});
+        const resp = try h.request("textDocument/completion", .{ .textDocument = .{ .uri = uri }, .position = .{ .line = 0, .character = 13 } });
+        const result = resp.object.get("result").?;
+        const items = if (result == .array) result.array.items else result.object.get("items").?.array.items;
+        var count: usize = 0;
+        var struct_item: ?std.json.Value = null;
+        for (items) |it| {
+            if (std.mem.eql(u8, it.object.get("label").?.string, "struct")) {
+                count += 1;
+                struct_item = it;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), count);
+        const item = struct_item.?.object;
+        try testing.expectEqual(c.expected_kind, item.get("kind").?.integer);
+        if (c.expected_text) |expected| {
+            try testing.expectEqual(2, item.get("insertTextFormat").?.integer);
+            try testing.expectEqualStrings(expected, item.get("textEdit").?.object.get("newText").?.string);
+            try testing.expectEqualStrings(c.expected_detail.?, item.get("detail").?.string);
+        } else {
+            try testing.expect(item.get("insertTextFormat") == null);
+            try testing.expect(item.get("detail") == null);
+            if (item.get("textEdit")) |edit| {
+                try testing.expectEqualStrings("struct", edit.object.get("newText").?.string);
+            }
         }
         _ = try h.request("shutdown", {});
         try h.notify("exit", {});

@@ -9475,12 +9475,12 @@ test "completion: statement and declaration snippets follow the syntax position"
         .{ "fn t() void {\n    if (true) {}\n    <|>\n}", statements },
         .{ "fn t(x: u8) void {\n    switch (x) {\n        else => {},\n    }\n    <|>\n}", statements },
         .{ "test \"a\" {\n    <|>\n}", statements },
-        // None inside expressions
-        .{ "fn t() void {\n    const a = <|>\n}", "" },
-        .{ "fn t() void {\n    _ = .{ 1, <|> };\n}", "" },
-        .{ "fn t() void {\n    t(<|>);\n}", "" },
+        // Only the `struct` keyword snippet is offered in expressions
+        .{ "fn t() void {\n    const a = <|>\n}", "struct" },
+        .{ "fn t() void {\n    _ = .{ 1, <|> };\n}", "struct" },
+        .{ "fn t() void {\n    t(<|>);\n}", "struct" },
         .{ "fn t(x: u8) void {\n    switch (x) {\n        <|>\n    }\n}", "" },
-        .{ "fn t() void {\n    defer <|>\n}", "" },
+        .{ "fn t() void {\n    defer <|>\n}", "struct" },
         // The word starts inside a token: after the `.` of a number, between the characters of an
         // operator (computing the position used to slice the text backwards and crash)
         .{ "fn t() void {\n    const x = 1.5<|>;\n    _ = x;\n}", "" },
@@ -9579,6 +9579,165 @@ test "completion: snippets insert declarations that fit the position and the sta
     try testing.expectEqual(added.cursor - 2, item.replace.?.start);
     try testing.expectEqual(added.cursor + 3, item.replace.?.end);
     try testing.expectEqualStrings("for (…) |value| {}", item.detail.?);
+}
+
+test "completion: struct keyword snippet adapts to semicolon and following tokens" {
+    const snippet_cases = [_]struct { []const u8, []const u8 }{
+        // Missing semicolon at declaration, return, and assignment ends
+        .{ "const S = str<|>", "struct {$0};" },
+        .{ "const S = <|>", "struct {$0};" },
+        .{ "const S: type = str<|>", "struct {$0};" },
+        .{ "const S = struct<|>", "struct {$0};" },
+        .{ "const S = str<|>\nconst T = u8;", "struct {$0};" },
+        .{ "fn t() void {\n    const S = str<|>\n}", "struct {$0};" },
+        .{ "fn t() type {\n    return str<|>\n}", "struct {$0};" },
+        .{ "fn t(T: *type) void {\n    T.* = str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    defer _ = str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    errdefer _ = str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    nosuspend _ = str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    suspend _ = str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    if (true) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    if (true) _ = str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    if (true) {} else if (false) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    if (true) if (false) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    if (true) if (false) {} else if (true) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    if (true) if (false) return 1 else return str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    if (true) comptime if (false) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() type {\n    comptime if (true) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() type {\n    comptime if (true) return 1 else return str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    defer if (true) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    while (true) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() void {\n    for (0..1) |_| return str<|>\n}", "struct {$0};" },
+        .{ "fn t() type {\n    comptime return str<|>\n}", "struct {$0};" },
+        .{ "fn t() type {\n    if (true) comptime return str<|>\n}", "struct {$0};" },
+        .{ "fn t() type {\n    const x = if (true) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() type {\n    const x = if (true) 1 else if (false) return str<|>\n}", "struct {$0};" },
+        .{ "fn t(x: *type) type {\n    x.* = if (true) return str<|>\n}", "struct {$0};" },
+        .{ "fn t() type {\n    return if (true) return str<|>\n}", "struct {$0};" },
+        // Existing semicolon is preserved
+        .{ "const S = str<|>;", "struct {$0}" },
+        .{ "const S = <|>;", "struct {$0}" },
+        .{ "fn t() void {\n    const S = str<|>;\n}", "struct {$0}" },
+        .{ "fn t() type {\n    return str<|>;\n}", "struct {$0}" },
+        .{ "fn t(T: *type) void {\n    T.* = str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    defer _ = str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    errdefer _ = str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    nosuspend _ = str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    suspend _ = str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    if (true) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    if (true) _ = str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    if (true) {} else if (false) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    if (true) if (false) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    if (true) if (false) {} else if (true) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    if (true) if (false) return 1 else return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    if (true) comptime if (false) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() type {\n    comptime if (true) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() type {\n    comptime if (true) return 1 else return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    defer if (true) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    while (true) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    for (0..1) |_| return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() type {\n    comptime return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() type {\n    if (true) comptime return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() type {\n    const x = if (true) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() type {\n    const x = if (true) 1 else if (false) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t(x: *type) type {\n    x.* = if (true) return str<|>;\n}", "struct {$0}" },
+        .{ "fn t() type {\n    return if (true) return str<|>;\n}", "struct {$0}" },
+        // A branch continued by `else` does not add a semicolon
+        .{ "fn t() void {\n    if (true) return str<|> else return;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    if (true) if (false) return str<|> else return;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    if (true) _ = str<|> else return;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    while (true) _ = str<|> else return;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    for (0..1) |_| _ = str<|> else return;\n}", "struct {$0}" },
+        // Nested expressions and type positions never add a semicolon
+        .{ "fn t() void {\n    bar(str<|>)\n}", "struct {$0}" },
+        .{ "fn t() type {\n    const x = if (true) return str<|> else u8;\n    return x;\n}", "struct {$0}" },
+        .{ "fn t() type {\n    const x = comptime if (true) return str<|> else u8;\n    return x;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    var x: str<|> = undefined;\n    _ = x;\n}", "struct {$0}" },
+        .{ "fn foo() str<|> {}", "struct {$0}" },
+        .{ "fn foo() ?str<|> {}", "struct {$0}" },
+        .{ "fn outer() fn() str<|> { return undefined; }", "struct {$0}" },
+        .{ "fn outer() *const fn() str<|> { return undefined; }", "struct {$0}" },
+        .{ "fn outer() *const fn() *fn() str<|> { return undefined; }", "struct {$0}" },
+        .{ "fn foo(x: str<|>) void {\n    _ = x;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    var x: *str<|> = undefined;\n    _ = x;\n}", "struct {$0}" },
+        .{ "fn t() void {\n    var x: ?str<|> = undefined;\n    _ = x;\n}", "struct {$0}" },
+        .{ "const T = if (true) str<|> else u8;", "struct {$0}" },
+        .{ "fn t(T: *type) void {\n    while (true) : (T.* = str<|>) {}\n}", "struct {$0}" },
+        .{ "const Outer = struct {\n    a: str<|>,\n};", "struct {$0}" },
+        // Member start keeps the declaration snippet
+        .{ "<|>", "const ${1:Name} = struct {$0};" },
+        .{ "str<|>", "const ${1:Name} = struct {$0};" },
+    };
+    for (snippet_cases, 0..) |c, i| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const added = try w.add("/p/main.zig", c[0]);
+        var ctx = w.db.beginRead(w.arena.allocator());
+        defer ctx.end();
+        var r = resolver(&w, &ctx);
+        const items = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = true })).items;
+        var snippet_count: usize = 0;
+        var keyword_count: usize = 0;
+        var got: ?[]const u8 = null;
+        for (items) |it| {
+            if (!std.mem.eql(u8, it.label, "struct")) continue;
+            if (it.kind == .snippet) {
+                snippet_count += 1;
+                got = it.snippet;
+            } else if (it.kind == .keyword) {
+                keyword_count += 1;
+            }
+        }
+        testing.expectEqual(@as(usize, 1), snippet_count) catch |err| {
+            std.debug.print("case {d}: `{s}` (snippet_count={d})\n", .{ i, c[0], snippet_count });
+            return err;
+        };
+        testing.expectEqual(@as(usize, 0), keyword_count) catch |err| {
+            std.debug.print("case {d}: `{s}` (keyword_count={d})\n", .{ i, c[0], keyword_count });
+            return err;
+        };
+        testing.expectEqualStrings(c[1], got.?) catch |err| {
+            std.debug.print("case {d}: `{s}`\n", .{ i, c[0] });
+            return err;
+        };
+    }
+
+    // When `{` or `(` already follows the cursor, keep the plain keyword item
+    const suppressed = [_][]const u8{
+        "const S = str<|> { a: u8 };",
+        "const S = str<|>(u8) {};",
+        "fn t() void {\n    var x: str<|> { a: u8 } = undefined;\n    _ = x;\n}",
+    };
+    for (suppressed, 0..) |case_src, i| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const added = try w.add("/p/main.zig", case_src);
+        var ctx = w.db.beginRead(w.arena.allocator());
+        defer ctx.end();
+        var r = resolver(&w, &ctx);
+        const items = (try completion.complete(&r, added.file, added.cursor, .{ .auto_import = false, .snippets = true })).items;
+        var has_keyword = false;
+        var has_snippet = false;
+        for (items) |it| {
+            if (!std.mem.eql(u8, it.label, "struct")) continue;
+            if (it.kind == .keyword) has_keyword = true;
+            if (it.kind == .snippet) has_snippet = true;
+        }
+        testing.expect(has_keyword and !has_snippet) catch |err| {
+            std.debug.print("suppressed case {d}: `{s}` (keyword={}, snippet={})\n", .{ i, case_src, has_keyword, has_snippet });
+            return err;
+        };
+    }
+
+    // With snippets disabled, `struct` remains a plain keyword
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const added = try w.add("/p/main.zig", "const S = str<|>");
+    try testing.expectEqualStrings("missing", try snippetOf(&w, added.file, added.cursor, "struct", .{ .auto_import = false, .snippets = false }));
+    try testing.expect(std.mem.indexOf(u8, try keywordLabels(&w, added.file, added.cursor, .{ .auto_import = false, .snippets = false }), "struct") != null);
 }
 
 /// Labels of the keyword items (`.keyword`) at the cursor, joined with `, `
