@@ -22,6 +22,7 @@ const context = @import("context.zig");
 const seed = @import("../ide_db/seed.zig");
 const symbol_kind = @import("../ide_db/symbol_kind.zig");
 const builtins = @import("builtins.zig");
+const format_strings = @import("format_strings.zig");
 const OwnerKey = database.hir.OwnerKey;
 
 pub const TokenType = enum(u32) {
@@ -54,6 +55,7 @@ pub const Modifier = struct {
     pub const escape: u32 = 1 << 6;
     pub const generic: u32 = 1 << 7;
     pub const typeFunction: u32 = 1 << 8;
+    pub const placeholder: u32 = 1 << 9;
 };
 
 pub const legend: types.SemanticTokensLegend = .{
@@ -64,7 +66,7 @@ pub const legend: types.SemanticTokensLegend = .{
         const final = out;
         break :blk &final;
     },
-    .tokenModifiers = &.{ "declaration", "readonly", "documentation", "defaultLibrary", "unused", "global", "escape", "generic", "typeFunction" },
+    .tokenModifiers = &.{ "declaration", "readonly", "documentation", "defaultLibrary", "unused", "global", "escape", "generic", "typeFunction", "placeholder" },
 };
 
 pub const Options = struct {
@@ -149,6 +151,9 @@ const Builder = struct {
     classes: std.AutoHashMapUnmanaged(OwnerKey, Class) = .empty,
     used: std.AutoHashMapUnmanaged(BindingKey, void) = .empty,
     declarations: std.ArrayList(BindingDecl) = .empty,
+    /// Starts of the string literals that are format strings (see `format_strings`); for a
+    /// multiline string literal, the start of its first line
+    format_literals: std.AutoHashMapUnmanaged(u32, void) = .empty,
     data: std.ArrayList(u32) = .empty,
     prev: types.Position = .{ .line = 0, .character = 0 },
     cursor_offset: usize = 0,
@@ -165,9 +170,16 @@ const Builder = struct {
         var children = node.children();
         while (children.next()) |child| switch (child) {
             .node => |n| try b.selectOwners(n, owner, owners, selected),
-            .token => |t| if (t.kind == .identifier and b.intersects(t.range())) {
-                if (owner) |index| selected[index] = true;
-                try b.visible_names.put(b.r.arena, t.range().end, {});
+            .token => |t| if (b.intersects(t.range())) switch (t.kind) {
+                .identifier => {
+                    if (owner) |index| selected[index] = true;
+                    try b.visible_names.put(b.r.arena, t.range().end, {});
+                },
+                // A string literal may be a format string, which the call around it decides
+                .string_literal, .multiline_string_literal_line => if (owner) |index| {
+                    selected[index] = true;
+                },
+                else => {},
             },
         };
     }
@@ -207,6 +219,30 @@ const Builder = struct {
                 }
             }
             try b.nestedUses(file, i, first_child, next_sibling, names);
+        }
+    }
+
+    /// Records the string literals among the arguments of `call` (in the member of `a`, which
+    /// starts at `offset`) that are format strings
+    fn markFormatStrings(b: *Builder, a: context.At, offset: u32, call: @FieldType(Body.Expr, "call")) resolve.Error!void {
+        var found: std.ArrayList(Body.ExprId) = .empty;
+        var visible = false;
+        for (call.args) |arg| {
+            const first = found.items.len;
+            try format_strings.literals(a.body, arg, &found, b.r.arena);
+            for (found.items[first..]) |l| {
+                const span = a.body.range(l);
+                if (b.intersects(.{ .start = offset + span.start, .end = offset + span.end })) visible = true;
+            }
+        }
+        if (!visible) return;
+        const args = try format_strings.formatArgs(b.r, a, call.callee);
+        if (args == 0) return;
+        for (call.args, 0..) |arg, j| {
+            if (j >= 32 or args & (@as(u32, 1) << @intCast(j)) == 0) continue;
+            found.clearRetainingCapacity();
+            try format_strings.literals(a.body, arg, &found, b.r.arena);
+            for (found.items) |l| try b.format_literals.put(b.r.arena, offset + a.body.range(l).start, {});
         }
     }
 
@@ -371,8 +407,9 @@ const Builder = struct {
                     lexical_def = try b.r.resolveName(file, @intCast(index), body, body.expr_scopes[i], expr.name_ref);
                     if (lexical_def) |def| try b.markUse(def);
                 }
-                if (b.visible != null and !b.visible_names.contains(node.offset + span.end)) continue;
                 a.seeded = null;
+                if (expr == .call) try b.markFormatStrings(a, node.offset, expr.call);
+                if (b.visible != null and !b.visible_names.contains(node.offset + span.end)) continue;
                 const abstract = a.exprType(expr_id);
                 // Infer with a call-site instance only where the class may depend on the
                 // concrete type: references to functions, namespaces, and so on have the same
@@ -486,37 +523,64 @@ const Builder = struct {
                 if (!b.intersects(token.range())) continue;
                 const semantic = if (token.kind == .identifier) b.names.get(token.offset + @as(u32, @intCast(token.text.len))) else null;
                 const c = semantic orelse syntaxClass(token, node, child_in_enum, b.zon) orelse continue;
-                if (b.options.partial and syntactic(c)) continue;
+                const format = switch (token.kind) {
+                    .string_literal => b.format_literals.contains(token.offset),
+                    .multiline_string_literal_line => b.format_literals.contains(node.offset),
+                    else => false,
+                };
+                const left_to_editor = b.options.partial and syntactic(c);
+                if (left_to_editor and !format) continue;
                 switch (token.kind) {
-                    .string_literal, .char_literal => try b.emitString(token, c),
+                    .string_literal, .char_literal, .multiline_string_literal_line => try b.emitString(token, c, format, left_to_editor),
                     else => try b.emit(token.offset, token.offset + token.text.len, c),
                 }
             },
         };
     }
 
-    /// A string or character literal, with each valid escape sequence as its own token carrying
-    /// `escape`; invalid escapes stay part of the surrounding text
-    fn emitString(b: *Builder, token: tree.SyntaxToken, c: Class) Allocator.Error!void {
+    /// A string or character literal, or a line of a multiline string literal. Each valid escape
+    /// sequence is its own token carrying `escape`; invalid escapes stay part of the surrounding
+    /// text. In a format string (`format`), each placeholder (`{...}`) is its own token carrying
+    /// `placeholder`, and each doubled brace (`{{`, `}}`) carries `escape`, as `std.Io.Writer.print`
+    /// parses them. `placeholders_only`: only the placeholders are emitted.
+    fn emitString(b: *Builder, token: tree.SyntaxToken, c: Class, format: bool, placeholders_only: bool) Allocator.Error!void {
         const text = token.text;
+        const multiline = token.kind == .multiline_string_literal_line;
         var segment: usize = 0;
-        var i: usize = 0;
+        // The leading `\\` of a line of a multiline string literal is not an escape
+        var i: usize = if (multiline) 2 else 0;
         while (i < text.len) {
-            if (text[i] != '\\') {
+            const ch = text[i];
+            var end = i;
+            var mods: u32 = undefined;
+            if (ch == '\\' and !multiline) {
+                if (std.zig.string_literal.parseEscapeSequence(text, &end) != .success) {
+                    i += 2;
+                    continue;
+                }
+                mods = Modifier.escape;
+            } else if (format and (ch == '{' or ch == '}')) {
+                if (i + 1 < text.len and text[i + 1] == ch) {
+                    end = i + 2;
+                    mods = Modifier.escape;
+                } else if (ch == '{' and std.mem.indexOfScalarPos(u8, text, i + 1, '}') != null) {
+                    end = std.mem.indexOfScalarPos(u8, text, i + 1, '}').? + 1;
+                    mods = Modifier.placeholder;
+                } else {
+                    // An unmatched brace is a compile error
+                    i += 1;
+                    continue;
+                }
+            } else {
                 i += 1;
                 continue;
             }
-            var end = i;
-            if (std.zig.string_literal.parseEscapeSequence(text, &end) != .success) {
-                i += 2;
-                continue;
-            }
-            try b.emit(token.offset + segment, token.offset + i, c);
-            try b.emit(token.offset + i, token.offset + end, .{ .type = c.type, .mods = c.mods | Modifier.escape });
+            if (!placeholders_only) try b.emit(token.offset + segment, token.offset + i, c);
+            if (!placeholders_only or mods == Modifier.placeholder) try b.emit(token.offset + i, token.offset + end, .{ .type = c.type, .mods = c.mods | mods });
             segment = end;
             i = end;
         }
-        try b.emit(token.offset + segment, token.offset + text.len, c);
+        if (!placeholders_only) try b.emit(token.offset + segment, token.offset + text.len, c);
     }
 
     fn emit(b: *Builder, start_offset: usize, end_offset: usize, c: Class) Allocator.Error!void {

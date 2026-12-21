@@ -1503,3 +1503,115 @@ test "semantic tokens mark generic functions as the compiler does and functions 
         .{ .needle = "GenericType(123", .ty = .function, .mods = TF },
     });
 }
+
+test "semantic tokens mark placeholders and doubled braces in strings that reach std.Io.Writer.print" {
+    const text =
+        \\const std = @import("std");
+        \\fn wrap(comptime f: []const u8, args: anytype) void {
+        \\    std.debug.print(f, args);
+        \\}
+        \\fn countdown(comptime f: []const u8, n: u32) void {
+        \\    if (n > 0) countdown(f, n - 1) else wrap(f, .{n});
+        \\}
+        \\fn print(comptime f: []const u8) void {
+        \\    _ = f;
+        \\}
+        \\const Point = struct {
+        \\    x: u32,
+        \\    pub fn format(p: Point, w: *std.Io.Writer) void {
+        \\        w.print("({d})", .{p.x});
+        \\    }
+        \\};
+        \\test {
+        \\    std.debug.print("hello {d} {{x}} \n", .{1});
+        \\    std.log.info("a {s}" ++ " b {any:>4}", .{ "x", 2 });
+        \\    wrap(
+        \\        \\multi {d}
+        \\    , .{1});
+        \\    countdown("count {d}", 2);
+        \\    std.debug.notFormat("not {d}");
+        \\    print("local {d}");
+        \\    const s = "decl {d}";
+        \\    std.debug.print(s, .{1});
+        \\    _ = "{d}";
+        \\    std.debug.print("unmatched } {", .{});
+        \\}
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const f = try w.fixture("//- /p/main.zig module:main\n" ++ text ++
+        \\
+        \\//- /zig/std/std.zig std
+        \\pub const Io = @import("Io.zig");
+        \\pub const debug = @import("debug.zig");
+        \\pub const log = @import("log.zig");
+        \\//- /zig/std/Io.zig std
+        \\pub const Writer = @import("Io/Writer.zig");
+        \\//- /zig/std/Io/Writer.zig std
+        \\const Writer = @This();
+        \\end: usize = 0,
+        \\pub fn print(w: *Writer, comptime fmt: []const u8, args: anytype) void {
+        \\    _ = .{ w, fmt, args };
+        \\}
+        \\//- /zig/std/debug.zig std
+        \\const std = @import("std");
+        \\pub fn print(comptime fmt: []const u8, args: anytype) void {
+        \\    var w: std.Io.Writer = .{};
+        \\    w.print(fmt, args);
+        \\}
+        \\pub fn notFormat(comptime s: []const u8) void {
+        \\    _ = s;
+        \\}
+        \\//- /zig/std/log.zig std
+        \\const std = @import("std");
+        \\pub fn info(comptime format: []const u8, args: anytype) void {
+        \\    log(format ++ "\n", args);
+        \\}
+        \\fn log(comptime format: []const u8, args: anytype) void {
+        \\    options.logFn("info: " ++ format, args);
+        \\}
+        \\const Options = struct {
+        \\    logFn: fn (comptime []const u8, anytype) void = std.debug.print,
+        \\};
+        \\const options: Options = .{};
+    );
+    const file = f.file("/p/main.zig");
+    const P = M.placeholder;
+    const E = M.escape;
+    const cases = [_]Case{
+        .{ .needle = "{d})\"", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{d} {{", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{s}\"", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{any:>4}", .ty = .string, .mods = P, .len = 8 },
+        .{ .needle = "{d}\n", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{d}\", 2", .ty = .string, .mods = P, .len = 3 },
+    };
+    const full = try tokens(&w, file, text, .utf16, null);
+    try check(full, text, .utf16, &cases);
+    try check(full, text, .utf16, &.{
+        .{ .needle = "\"hello ", .ty = .string, .len = 7 },
+        .{ .needle = " {{x", .ty = .string, .len = 1 },
+        .{ .needle = "{{x", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "x}}", .ty = .string, .len = 1 },
+        .{ .needle = "}} \\n", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "\\n\", .{1}", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "\\\\multi", .ty = .string, .len = 8 },
+        // Strings that do not reach a format parameter at the call are plain strings
+        .{ .needle = "\"not {d}\"", .ty = .string, .len = 9 },
+        .{ .needle = "\"local {d}\"", .ty = .string, .len = 11 },
+        .{ .needle = "\"decl {d}\"", .ty = .string, .len = 10 },
+        .{ .needle = "\"{d}\";", .ty = .string, .len = 5 },
+        // Unmatched braces are compile errors and stay part of the string
+        .{ .needle = "\"unmatched } {\"", .ty = .string, .len = 15 },
+    });
+    // Placeholders need analysis and are sent in partial mode, without the rest of the string
+    const partial = try tokensWith(&w, file, text, .utf16, null, .{ .partial = true });
+    try check(partial, text, .utf16, &cases);
+    try testing.expectEqual(null, tokenAt(partial, offsets.offsetToPosition(text, std.mem.indexOf(u8, text, "{{x").?, .utf16)));
+    try testing.expectEqual(null, tokenAt(partial, offsets.offsetToPosition(text, std.mem.indexOf(u8, text, "\"hello").?, .utf16)));
+    // A range that covers only the literal still finds the call
+    try check(try tokens(&w, file, text, .utf16, needleRange(text, "{any:>4}", .utf16)), text, .utf16, &.{
+        .{ .needle = "{any:>4}", .ty = .string, .mods = P, .len = 8 },
+    });
+}

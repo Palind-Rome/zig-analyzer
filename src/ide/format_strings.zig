@@ -1,0 +1,162 @@
+//! Format strings: the string literals whose value becomes the format string of
+//! `std.Io.Writer.print`, where the compiler parses placeholders (`{d}`) and doubled braces.
+//!
+//! A format parameter is the comptime parameter of `std.Io.Writer.print`, or a comptime parameter
+//! that a function passes to a format parameter of the function it calls, by itself or as an
+//! operand of `++` (`std.debug.print`, `std.log.info`, `std.fmt.allocPrint`, and wrappers written
+//! the same way). A string literal is a format string when it is such an argument at a call:
+//! the literal itself, or an operand of `++`. A string that reaches a call only through a
+//! declaration (`const f = "{d}"; print(f, ...)`) is not marked.
+
+const std = @import("std");
+const engine = @import("../db/engine.zig");
+const database = @import("../database.zig");
+const resolve = @import("../names/resolve.zig");
+const Resolver = resolve.Resolver;
+const Body = @import("../hir/Body.zig");
+const context = @import("context.zig");
+const queries = @import("../sema/queries.zig");
+const FileId = @import("../base/Vfs.zig").FileId;
+
+/// Bit `i`: parameter `i` of the function is a format parameter (only the first 32 parameters,
+/// as with the parameter bits of function types)
+pub const Params = struct {
+    pub const kind: engine.Kind = .derived;
+    pub const Key = database.hir.OwnerKey;
+    pub const Value = u32;
+    /// Within a cycle of mutually calling functions, a read of a function in the cycle only adds
+    /// the parameters it forwards to
+    pub const fixpoint = true;
+
+    pub fn compute(ctx: *database.Db.Ctx, key: Key) engine.Error!Value {
+        var scratch: std.heap.ArenaAllocator = .init(ctx.db.gpa);
+        defer scratch.deinit();
+        var r: Resolver = .{ .ctx = ctx, .arena = scratch.allocator() };
+        return formatParams(&r, key);
+    }
+
+    pub fn cycleFallback(_: Key) Value {
+        return 0;
+    }
+
+    pub fn depthFallback(_: Key) Value {
+        return 0;
+    }
+};
+
+fn bit(i: usize) u32 {
+    return if (i < 32) @as(u32, 1) << @intCast(i) else 0;
+}
+
+fn formatParams(r: *Resolver, key: database.hir.OwnerKey) resolve.Error!u32 {
+    const tree = try r.itemTree(key.file);
+    const index = tree.itemOf(key.item) orelse return 0;
+    if (tree.items[index].kind != .@"fn") return 0;
+    const body = try r.ctx.get(database.hir.ItemBody, key);
+    var comptime_params: u32 = 0;
+    for (body.params, 0..) |p, i| if (body.binding(p).is_comptime) {
+        comptime_params |= bit(i);
+    };
+    if (comptime_params == 0) return 0;
+    if (try isWriterPrint(r, key)) return comptime_params;
+    var found: u32 = 0;
+    var at: ?context.At = null;
+    for (body.exprs) |expr| {
+        const call = switch (expr) {
+            .call => |c| c,
+            else => continue,
+        };
+        for (call.args, 0..) |arg, j| {
+            const forwarded = try forwardedParams(r, key.file, index, body, arg) & comptime_params & ~found;
+            if (forwarded == 0) continue;
+            if (at == null) at = try memberAt(r, key, index, body) orelse return found;
+            const target = try calledFunction(r, at.?, call.callee) orelse continue;
+            if (try r.ctx.get(Params, target.key) & bit(j + @intFromBool(target.bound)) != 0) found |= forwarded;
+        }
+    }
+    return found;
+}
+
+/// The parameters of the function (member `item`) that the argument `e` consists of: a parameter
+/// name, or operands of `++`
+fn forwardedParams(r: *Resolver, file: FileId, item: u32, body: *const Body, e: Body.ExprId) resolve.Error!u32 {
+    switch (body.expr(e)) {
+        .name_ref => |name| {
+            const def = try r.resolveName(file, item, body, body.expr_scopes[@backingInt(e)], name) orelse return 0;
+            const local = switch (def) {
+                .local => |l| l,
+                else => return 0,
+            };
+            if (local.file != file or local.item != item) return 0;
+            for (body.params, 0..) |p, i| if (p == local.binding) return bit(i);
+            return 0;
+        },
+        .binary => |bin| {
+            if (bin.op != .plus_plus) return 0;
+            return try forwardedParams(r, file, item, body, bin.lhs) | try forwardedParams(r, file, item, body, bin.rhs);
+        },
+        else => return 0,
+    }
+}
+
+fn memberAt(r: *Resolver, key: database.hir.OwnerKey, item: u32, body: *const Body) resolve.Error!?context.At {
+    const node = (try r.ctx.get(database.syntax.FileAstIdMap, key.file)).get(key.item) orelse return null;
+    return .{
+        .file = key.file,
+        .item = item,
+        .node = node,
+        .owner = key,
+        .body = body,
+        .res = try r.ctx.get(database.sema.Infer, .{ .owner = key, .mode = .full }),
+        .rel = 0,
+        .ip = r.ctx.db.env.ip,
+    };
+}
+
+/// `key` is `print` of `std.Io.Writer` in the standard library of the compilation of its file
+fn isWriterPrint(r: *Resolver, key: database.hir.OwnerKey) resolve.Error!bool {
+    const std_root = try r.ctx.get(database.ModuleGraph.StdRoot, try r.fileContext(key.file)) orelse return false;
+    var ns: resolve.Namespace = .{ .file = std_root, .container = 0 };
+    for ([_][]const u8{ "Io", "Writer" }) |name| {
+        const def = try r.memberDef(ns, ns.file, name) orelse return false;
+        const t = (try queries.defType(r, def, null, null)).asType() orelse return false;
+        ns = try queries.namespaceOfType(r, t) orelse return false;
+    }
+    if (ns.file != key.file) return false;
+    const def = try r.memberDef(ns, ns.file, "print") orelse return false;
+    return switch (def) {
+        .item => |it| std.meta.eql(try r.ownerKey(it.file, it.item), key),
+        else => false,
+    };
+}
+
+/// The string literals in the argument `e`: the literal itself, or operands of `++`
+pub fn literals(body: *const Body, e: Body.ExprId, out: *std.ArrayList(Body.ExprId), gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+    switch (body.expr(e)) {
+        .literal => |text| if (text.len > 0 and (text[0] == '"' or text[0] == '\\')) try out.append(gpa, e),
+        .binary => |bin| if (bin.op == .plus_plus) {
+            try literals(body, bin.lhs, out, gpa);
+            try literals(body, bin.rhs, out, gpa);
+        },
+        else => {},
+    }
+}
+
+/// The format parameters among the arguments of a call to `callee_e` in the member of `a`: bit
+/// `j` is argument `j`
+pub fn formatArgs(r: *Resolver, a: context.At, callee_e: Body.ExprId) resolve.Error!u32 {
+    const target = try calledFunction(r, a, callee_e) orelse return 0;
+    const params = try r.ctx.get(Params, target.key);
+    return if (target.bound) params >> 1 else params;
+}
+
+/// The function declaration that a call to `callee_e` (in the member of `a`) calls, and whether
+/// the call binds the receiver to the first parameter. A function-typed field
+/// (`std.options.logFn(...)`) calls the function of its inferred value (see `context.callee`).
+fn calledFunction(r: *Resolver, a: context.At, callee_e: Body.ExprId) resolve.Error!?struct { key: database.hir.OwnerKey, bound: bool } {
+    const target = try context.callee(r, a, callee_e) orelse return null;
+    return switch (target.def) {
+        .item => |it| if ((try r.itemTree(it.file)).items[it.item].kind == .@"fn") .{ .key = try r.ownerKey(it.file, it.item), .bound = target.bound } else null,
+        else => null,
+    };
+}
