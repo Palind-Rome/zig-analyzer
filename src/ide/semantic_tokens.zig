@@ -51,6 +51,7 @@ pub const Modifier = struct {
     pub const defaultLibrary: u32 = 1 << 3;
     pub const unused: u32 = 1 << 4;
     pub const global: u32 = 1 << 5;
+    pub const escape: u32 = 1 << 6;
 };
 
 pub const legend: types.SemanticTokensLegend = .{
@@ -61,7 +62,7 @@ pub const legend: types.SemanticTokensLegend = .{
         const final = out;
         break :blk &final;
     },
-    .tokenModifiers = &.{ "declaration", "readonly", "documentation", "defaultLibrary", "unused", "global" },
+    .tokenModifiers = &.{ "declaration", "readonly", "documentation", "defaultLibrary", "unused", "global", "escape" },
 };
 
 pub const Options = struct {
@@ -474,14 +475,42 @@ const Builder = struct {
                 if (!b.intersects(token.range())) continue;
                 const semantic = if (token.kind == .identifier) b.names.get(token.offset + @as(u32, @intCast(token.text.len))) else null;
                 const c = semantic orelse syntaxClass(token, node, child_in_enum, b.zon) orelse continue;
-                if (!(b.options.partial and syntactic(c))) try b.emit(token, c);
+                if (b.options.partial and syntactic(c)) continue;
+                switch (token.kind) {
+                    .string_literal, .char_literal => try b.emitString(token, c),
+                    else => try b.emit(token.offset, token.offset + token.text.len, c),
+                }
             },
         };
     }
 
-    fn emit(b: *Builder, token: tree.SyntaxToken, c: Class) Allocator.Error!void {
-        const start = b.position(token.offset);
-        const end = b.position(token.offset + token.text.len);
+    /// A string or character literal, with each valid escape sequence as its own token carrying
+    /// `escape`; invalid escapes stay part of the surrounding text
+    fn emitString(b: *Builder, token: tree.SyntaxToken, c: Class) Allocator.Error!void {
+        const text = token.text;
+        var segment: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (text[i] != '\\') {
+                i += 1;
+                continue;
+            }
+            var end = i;
+            if (std.zig.string_literal.parseEscapeSequence(text, &end) != .success) {
+                i += 2;
+                continue;
+            }
+            try b.emit(token.offset + segment, token.offset + i, c);
+            try b.emit(token.offset + i, token.offset + end, .{ .type = c.type, .mods = c.mods | Modifier.escape });
+            segment = end;
+            i = end;
+        }
+        try b.emit(token.offset + segment, token.offset + text.len, c);
+    }
+
+    fn emit(b: *Builder, start_offset: usize, end_offset: usize, c: Class) Allocator.Error!void {
+        const start = b.position(start_offset);
+        const end = b.position(end_offset);
         if (end.line != start.line or end.character == start.character) return;
         if (b.range) |range| {
             if (!before(range.start, range.end) or !before(start, range.end) or !before(range.start, end)) return;

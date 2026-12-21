@@ -1353,3 +1353,53 @@ test "semantic tokens classify @SpirvType aliases as types" {
         .{ .needle = "Sampler;", .ty = .type, .mods = M.readonly },
     });
 }
+
+test "semantic tokens split valid escape sequences out of string and character literals" {
+    const text =
+        \\const a = "hi\n\t\"q\"\x41\u{1F600}end";
+        \\const b = '\n';
+        \\const c = 'x';
+        \\const d = "bad\q";
+        \\const e = "é\\";
+        \\const f =
+        \\    \\raw\n
+        \\;
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const file = (try w.add("/p/main.zig", text)).file;
+    const E = M.escape;
+    const full = try tokens(&w, file, text, .utf16, null);
+    try check(full, text, .utf16, &.{
+        .{ .needle = "\"hi", .ty = .string, .len = 3 },
+        .{ .needle = "\\n\\t", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "\\t", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "\\\"q", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "q\\\"", .ty = .string, .len = 1 },
+        .{ .needle = "\\\"\\x", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "\\x41", .ty = .string, .mods = E, .len = 4 },
+        .{ .needle = "\\u{1F600}", .ty = .string, .mods = E, .len = 9 },
+        .{ .needle = "end\"", .ty = .string, .len = 4 },
+        // Character literals have the same escapes
+        .{ .needle = "'\\n'", .ty = .string, .len = 1 },
+        .{ .needle = "\\n';", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "';", .ty = .string, .len = 1 },
+        .{ .needle = "'x'", .ty = .string, .len = 3 },
+        // An invalid escape stays part of the string
+        .{ .needle = "\"bad", .ty = .string, .len = 7 },
+        // Lengths follow the negotiated encoding
+        .{ .needle = "\"é", .ty = .string, .len = 2 },
+        .{ .needle = "\\\\\"", .ty = .string, .mods = E, .len = 2 },
+        // Multiline string literals do not support escapes
+        .{ .needle = "\\\\raw", .ty = .string, .len = 7 },
+    });
+    try testing.expectEqual(null, tokenAt(full, offsets.offsetToPosition(text, std.mem.indexOf(u8, text, "\\q").?, .utf16)));
+    // A range inside a literal keeps only the parts it covers
+    const ranged = try tokens(&w, file, text, .utf16, needleRange(text, "\\t", .utf16));
+    try testing.expectEqual(5, ranged.len);
+    try check(ranged, text, .utf16, &.{.{ .needle = "\\t", .ty = .string, .mods = E, .len = 2 }});
+    // Escapes are syntactic and left to the editor in partial mode
+    const partial = try tokensWith(&w, file, text, .utf16, null, .{ .partial = true });
+    try testing.expectEqual(null, tokenAt(partial, offsets.offsetToPosition(text, std.mem.indexOf(u8, text, "\\t").?, .utf16)));
+}
