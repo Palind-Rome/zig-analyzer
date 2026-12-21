@@ -1981,6 +1981,9 @@ test "struct keyword snippet adapts to semicolon and respects completion.snippet
         } else {
             try testing.expect(item.get("insertTextFormat") == null);
             try testing.expect(item.get("detail") == null);
+            if (item.get("textEdit")) |edit| {
+                try testing.expectEqualStrings("struct", edit.object.get("newText").?.string);
+            }
         }
         _ = try h.request("shutdown", {});
         try h.notify("exit", {});

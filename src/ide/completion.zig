@@ -2986,14 +2986,33 @@ fn expressionEndMissingSemicolon(path: []const SyntaxNode) bool {
     if ((lastChildNode(parent) orelse return false).offset != name.offset) return false;
     return switch (parent.kind()) {
         .var_decl => tokensBefore(parent, name).equal and parent.childToken(.semicolon) == null,
-        .return_expr => if (path.len >= 3) blk: {
-            const stmt = path[path.len - 3];
-            break :blk (stmt.kind() == .expr_stmt or stmt.kind() == .comptime_stmt) and stmt.childToken(.semicolon) == null;
-        } else false,
-        .assign_expr => if (tokensBefore(parent, name).equal and path.len >= 3) blk: {
-            const stmt = path[path.len - 3];
-            break :blk (stmt.kind() == .expr_stmt or stmt.kind() == .comptime_stmt) and stmt.childToken(.semicolon) == null;
-        } else false,
+        .return_expr => path.len >= 3 and statementEndMissingSemicolon(path, path.len - 3),
+        .assign_expr => tokensBefore(parent, name).equal and path.len >= 3 and statementEndMissingSemicolon(path, path.len - 3),
+        else => false,
+    };
+}
+
+/// Whether `path[index]` owns an expression ended by a `;` that is missing. In an unbraced
+/// control-flow body, an `else` takes the place of the semicolon.
+fn statementEndMissingSemicolon(path: []const SyntaxNode, index: usize) bool {
+    const stmt = path[index];
+    if (stmt.childToken(.semicolon) != null) return false;
+    return switch (stmt.kind()) {
+        .expr_stmt, .comptime_stmt, .defer_stmt, .errdefer_stmt, .nosuspend_stmt, .suspend_stmt => true,
+        .if_expr, .while_expr, .for_expr => stmt.childNode(.else_clause) == null and controlFlowIsStatement(path, index),
+        else => false,
+    };
+}
+
+/// Whether the control-flow node at `path[index]` is a statement rather than a nested expression
+fn controlFlowIsStatement(path: []const SyntaxNode, index: usize) bool {
+    if (index == 0) return false;
+    return switch (path[index - 1].kind()) {
+        .block => true,
+        .else_clause => index >= 2 and switch (path[index - 2].kind()) {
+            .if_expr, .while_expr, .for_expr => controlFlowIsStatement(path, index - 2),
+            else => false,
+        },
         else => false,
     };
 }
@@ -3006,7 +3025,10 @@ fn isFnDeclReturnTypeEnd(path: []const SyntaxNode) bool {
         if ((lastChildNode(p) orelse return false).offset != path[i].offset) return false;
         switch (p.kind()) {
             .optional_type, .error_union_type, .ptr_type, .slice_type, .array_type => i -= 1,
-            .fn_proto => return i >= 2 and path[i - 2].kind() == .fn_decl and path[i - 2].childNode(.block) != null,
+            .fn_proto => {
+                if (i >= 2 and path[i - 2].kind() == .fn_decl) return path[i - 2].childNode(.block) != null;
+                i -= 1;
+            },
             else => return false,
         }
     }
