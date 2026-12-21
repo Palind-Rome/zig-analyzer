@@ -18,6 +18,7 @@ const InternPool = @import("../sema/InternPool.zig");
 const FileId = @import("../base/Vfs.zig").FileId;
 const ast = @import("../syntax/ast.zig");
 const engine = @import("../db/engine.zig");
+const eval = @import("../sema/eval.zig");
 
 pub const Kind = enum { namespace, @"struct", @"enum", type, function, method, variable, field, enum_member, parameter, type_parameter };
 
@@ -97,6 +98,27 @@ pub fn ofValue(r: *Resolver, tv: InternPool.TypedValue, fallback: Kind) resolve.
         .ptr_type => |p| if (ip.key(p.child) == .fn_type) .function else fallback,
         else => fallback,
     };
+}
+
+/// Properties of a function type `ty` beyond its kind; none for other types
+pub const FnTraits = struct {
+    /// Generic as in the compiler (`@typeInfo(F).@"fn".is_generic`): has comptime parameters, or
+    /// parameter or return types that are generic or comptime-only. A type that is not fully known
+    /// does not make the function generic.
+    generic: bool = false,
+    /// The return type is `type`
+    type_function: bool = false,
+};
+
+pub fn fnTraits(r: *Resolver, ty: InternPool.Index) resolve.Error!FnTraits {
+    const f = switch (r.ctx.db.env.ip.key(ty)) {
+        .fn_type => |f| f,
+        else => return .{},
+    };
+    const type_function = !f.generic_ret and f.ret == .type_type;
+    if (f.hasGenericParams() or f.generic_ret or type_function) return .{ .generic = true, .type_function = type_function };
+    for (f.params) |p| if (try eval.isComptimeOnly(r, p)) return .{ .generic = true };
+    return .{ .generic = try eval.isComptimeOnly(r, f.ret) };
 }
 
 /// A local binding (of type `tv`): a parameter whose value is a type is a type parameter
