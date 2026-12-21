@@ -553,6 +553,8 @@ const Builder = struct {
         const text = token.text;
         const multiline = token.kind == .multiline_string_literal_line;
         var segment: usize = 0;
+        // No `}` follows this position: an opening brace from here on is unmatched
+        var no_close_from = text.len;
         // The leading `\\` of a line of a multiline string literal is not an escape
         var i: usize = if (multiline) 2 else 0;
         while (i < text.len) {
@@ -569,10 +571,11 @@ const Builder = struct {
                 if (i + 1 < text.len and text[i + 1] == ch) {
                     end = i + 2;
                     mods = Modifier.escape;
-                } else if (ch == '{' and std.mem.indexOfScalarPos(u8, text, i + 1, '}') != null) {
+                } else if (ch == '{' and i < no_close_from and std.mem.indexOfScalarPos(u8, text, i + 1, '}') != null) {
                     end = std.mem.indexOfScalarPos(u8, text, i + 1, '}').? + 1;
                     mods = Modifier.placeholder;
                 } else {
+                    if (ch == '{' and i < no_close_from) no_close_from = i;
                     // An unmatched brace is a compile error
                     i += 1;
                     continue;

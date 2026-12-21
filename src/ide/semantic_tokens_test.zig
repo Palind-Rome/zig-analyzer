@@ -1530,6 +1530,13 @@ test "semantic tokens mark generic functions as the compiler does and functions 
 }
 
 test "semantic tokens mark placeholders and doubled braces in strings that reach std.Io.Writer.print" {
+    // Each constant mentions the previous one twice: following every mention would visit 2^40
+    // initializers
+    const chain_fn = comptime blk: {
+        var out: []const u8 = "fn chain(comptime f: []const u8) void {\n    const x0 = \"\";\n";
+        for (1..41) |i| out = out ++ std.fmt.comptimePrint("    const x{d} = x{d} ++ x{d};\n", .{ i, i - 1, i - 1 });
+        break :blk out ++ "    std.debug.print(f ++ x40, .{});\n}";
+    };
     const text =
         \\const std = @import("std");
         \\fn wrap(comptime f: []const u8, args: anytype) void {
@@ -1539,6 +1546,9 @@ test "semantic tokens mark placeholders and doubled braces in strings that reach
         \\    const with_prefix = "> " ++ f;
         \\    const full = with_prefix ++ "\n";
         \\    std.debug.print(full, args);
+        \\}
+        \\fn flip(comptime a: []const u8, comptime b: []const u8, n: u32) void {
+        \\    if (n > 0) flip(b, a, n - 1) else std.debug.print(a, .{});
         \\}
         \\fn countdown(comptime f: []const u8, n: u32) void {
         \\    if (n > 0) countdown(f, n - 1) else wrap(f, .{n});
@@ -1566,8 +1576,12 @@ test "semantic tokens mark placeholders and doubled braces in strings that reach
         \\    std.debug.print(s, .{1});
         \\    _ = "{d}";
         \\    std.debug.print("unmatched } {", .{});
+        \\    std.debug.print("open {a {b \t", .{});
+        \\    flip("plain", "flip {d}", 1);
+        \\    chain("chain {d}");
         \\}
-    ;
+        \\
+    ++ chain_fn;
     var w: World = undefined;
     try w.init();
     defer w.deinit();
@@ -1636,6 +1650,12 @@ test "semantic tokens mark placeholders and doubled braces in strings that reach
         .{ .needle = "\"{d}\";", .ty = .string, .len = 5 },
         // Unmatched braces are compile errors and stay part of the string
         .{ .needle = "\"unmatched } {\"", .ty = .string, .len = 15 },
+        // Unmatched opening braces stay part of the string, and later escapes are still found
+        .{ .needle = "\"open {a {b ", .ty = .string, .len = 12 },
+        .{ .needle = "\\t\", .{});", .ty = .string, .mods = E, .len = 2 },
+        // A recursive call that swaps its parameters still forwards both
+        .{ .needle = "{d}\", 1);", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{d}\");\n}", .ty = .string, .mods = P, .len = 3 },
     });
     // Placeholders need analysis and are sent in partial mode, without the rest of the string
     const partial = try tokensWith(&w, file, text, .utf16, null, .{ .partial = true });

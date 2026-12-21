@@ -72,28 +72,50 @@ fn formatParams(r: *Resolver, key: database.hir.OwnerKey, inst: ?Index) resolve.
     };
     if (comptime_params == 0) return 0;
     if (try isWriterPrint(r, key)) return comptime_params;
-    var found: u32 = 0;
-    var at: ?context.At = null;
+    // The arguments that consist of comptime parameters. The function an argument is passed to is
+    // resolved only while one of its parameters is not known to be a format parameter yet.
+    const Target = struct { callee: Params.Key, param: usize };
+    const Forward = struct { params: u32, callee_e: Body.ExprId, arg: usize, target: ??Target = null };
+    var forwards: std.ArrayList(Forward) = .empty;
+    var locals: std.AutoHashMapUnmanaged(Body.BindingId, u32) = .empty;
     for (body.exprs) |expr| {
         const call = switch (expr) {
             .call => |c| c,
             else => continue,
         };
         for (call.args, 0..) |arg, j| {
-            const forwarded = try forwardedParams(r, key.file, index, body, arg) & comptime_params & ~found;
-            if (forwarded == 0) continue;
-            if (at == null) at = try memberAt(r, key, index, body, inst) orelse return found;
-            const target = try calledFunction(r, at.?, call.callee) orelse continue;
-            const params = try r.ctx.get(Params, .{ .owner = target.key, .inst = try queries.rootInst(r, target.key.file, inst) });
-            if (params & bit(j + @intFromBool(target.bound)) != 0) found |= forwarded;
+            const forwarded = try forwardedParams(r, key.file, index, body, arg, &locals) & comptime_params;
+            if (forwarded != 0) try forwards.append(r.arena, .{ .params = forwarded, .callee_e = call.callee, .arg = j });
         }
     }
-    return found;
+    if (forwards.items.len == 0) return 0;
+    const at = try memberAt(r, key, index, body, inst) orelse return 0;
+    // A function that calls itself can pass its parameters on in another order (`f(b, a)`), which
+    // one computation does not finish: its own calls read the parameters found so far until
+    // nothing changes
+    const self: Params.Key = .{ .owner = key, .inst = inst };
+    var found: u32 = 0;
+    while (true) {
+        const before = found;
+        for (forwards.items) |*f| {
+            if (f.params & ~found == 0) continue;
+            if (f.target == null) f.target = if (try calledFunction(r, at, f.callee_e)) |t| .{
+                .callee = .{ .owner = t.key, .inst = try queries.rootInst(r, t.key.file, inst) },
+                .param = f.arg + @intFromBool(t.bound),
+            } else @as(?Target, null);
+            const target = f.target.? orelse continue;
+            const params = if (std.meta.eql(target.callee, self)) found else try r.ctx.get(Params, target.callee);
+            if (params & bit(target.param) != 0) found |= f.params;
+        }
+        if (found == before) return found;
+    }
 }
 
 /// The parameters of the function (member `item`) that the argument `e` consists of: a parameter
-/// name, operands of `++`, or the initializer of a local constant
-fn forwardedParams(r: *Resolver, file: FileId, item: u32, body: *const Body, e: Body.ExprId) resolve.Error!u32 {
+/// name, operands of `++`, or the initializer of a local constant. `locals` holds the result of
+/// each local constant already followed, as a chain of constants can mention each other many
+/// times (`const b = a ++ a;`).
+fn forwardedParams(r: *Resolver, file: FileId, item: u32, body: *const Body, e: Body.ExprId, locals: *std.AutoHashMapUnmanaged(Body.BindingId, u32)) resolve.Error!u32 {
     switch (body.expr(e)) {
         .name_ref => |name| {
             const def = try r.resolveName(file, item, body, body.expr_scopes[@backingInt(e)], name) orelse return 0;
@@ -104,13 +126,19 @@ fn forwardedParams(r: *Resolver, file: FileId, item: u32, body: *const Body, e: 
             if (local.file != file or local.item != item) return 0;
             for (body.params, 0..) |p, i| if (p == local.binding) return bit(i);
             const binding = body.binding(local.binding);
-            // A constant's initializer comes before it, so following initializers ends
             if (binding.kind != .local_const) return 0;
-            return forwardedParams(r, file, item, body, binding.init orelse return 0);
+            const init = binding.init orelse return 0;
+            const gop = try locals.getOrPut(r.arena, local.binding);
+            if (gop.found_existing) return gop.value_ptr.*;
+            // A constant's initializer comes before it, so a chain of initializers ends
+            gop.value_ptr.* = 0;
+            const params = try forwardedParams(r, file, item, body, init, locals);
+            try locals.put(r.arena, local.binding, params);
+            return params;
         },
         .binary => |bin| {
             if (bin.op != .plus_plus) return 0;
-            return try forwardedParams(r, file, item, body, bin.lhs) | try forwardedParams(r, file, item, body, bin.rhs);
+            return try forwardedParams(r, file, item, body, bin.lhs, locals) | try forwardedParams(r, file, item, body, bin.rhs, locals);
         },
         else => return 0,
     }
