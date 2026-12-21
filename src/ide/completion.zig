@@ -3000,6 +3000,7 @@ fn statementEndMissingSemicolon(path: []const SyntaxNode, index: usize) bool {
     return switch (stmt.kind()) {
         .expr_stmt, .comptime_stmt, .defer_stmt, .errdefer_stmt, .nosuspend_stmt, .suspend_stmt => stmt.childToken(.semicolon) == null,
         .if_expr, .while_expr, .for_expr => isControlBody(stmt, expr) and controlEndMissingSemicolon(path, index - 1, expr.range().end),
+        .comptime_expr => controlEndMissingSemicolon(path, index - 1, expr.range().end),
         .else_clause => blk: {
             if (index < 2) break :blk false;
             const control = path[index - 2];
@@ -3021,9 +3022,9 @@ fn isControlBody(control: SyntaxNode, child: SyntaxNode) bool {
     };
 }
 
-/// Whether the control-flow node at `path[index]` is inside a statement that ends at
-/// `expression_end` and whose `;` is missing, walking out through nested control-flow bodies,
-/// `else` branches, and `comptime` expressions
+/// Whether the control-flow or `comptime` node at `path[index]` is inside a statement or
+/// declaration that ends at `expression_end` and whose `;` is missing, walking out through nested
+/// control-flow bodies, `else` branches, `comptime` expressions, assignments, and `return` operands
 fn controlEndMissingSemicolon(path: []const SyntaxNode, index: usize, expression_end: u32) bool {
     var i = index;
     while (i > 0) {
@@ -3049,7 +3050,8 @@ fn controlEndMissingSemicolon(path: []const SyntaxNode, index: usize, expression
                     else => return false,
                 }
             },
-            .comptime_expr => i -= 1,
+            .comptime_expr, .assign_expr, .return_expr => i -= 1,
+            .var_decl => return parent.childToken(.semicolon) == null,
             else => return false,
         }
     }
