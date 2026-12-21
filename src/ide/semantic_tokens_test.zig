@@ -1647,3 +1647,70 @@ test "semantic tokens mark placeholders and doubled braces in strings that reach
         .{ .needle = "{any:>4}", .ty = .string, .mods = P, .len = 8 },
     });
 }
+
+test "semantic format strings follow the compilation of the calling file" {
+    // A root `std_options.logFn` in one compilation must not decide the format strings of another
+    const a_text =
+        \\const std = @import("std");
+        \\pub const std_options: std.Options = .{ .logFn = quiet };
+        \\fn quiet(comptime format: []const u8, args: anytype) void {
+        \\    _ = .{ format, args };
+        \\}
+        \\test {
+        \\    std.log.info("a {d}", .{1});
+        \\}
+    ;
+    const b_text =
+        \\const std = @import("std");
+        \\test {
+        \\    std.log.info("b {d}", .{1});
+        \\}
+    ;
+    inline for (.{ true, false }) |a_first| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const f = try w.fixture("//- /p/a.zig module:a\n" ++ a_text ++ "\n//- /p/b.zig module:b\n" ++ b_text ++
+            \\
+            \\//- /zig/std/std.zig std
+            \\const root = @import("root");
+            \\pub const Io = @import("Io.zig");
+            \\pub const debug = @import("debug.zig");
+            \\pub const log = @import("log.zig");
+            \\pub const Options = struct {
+            \\    logFn: fn (comptime []const u8, anytype) void = debug.print,
+            \\};
+            \\pub const options: Options = if (@hasDecl(root, "std_options")) root.std_options else .{};
+            \\//- /zig/std/Io.zig std
+            \\pub const Writer = @import("Io/Writer.zig");
+            \\//- /zig/std/Io/Writer.zig std
+            \\const Writer = @This();
+            \\end: usize = 0,
+            \\pub fn print(w: *Writer, comptime fmt: []const u8, args: anytype) void {
+            \\    _ = .{ w, fmt, args };
+            \\}
+            \\//- /zig/std/debug.zig std
+            \\const std = @import("std");
+            \\pub fn print(comptime fmt: []const u8, args: anytype) void {
+            \\    var w: std.Io.Writer = .{};
+            \\    w.print(fmt, args);
+            \\}
+            \\//- /zig/std/log.zig std
+            \\const std = @import("std");
+            \\pub fn info(comptime format: []const u8, args: anytype) void {
+            \\    std.options.logFn(format, args);
+            \\}
+        );
+        const a_file = f.file("/p/a.zig");
+        const b_file = f.file("/p/b.zig");
+        const a_quiet = [_]Case{.{ .needle = "\"a {d}\"", .ty = .string, .len = 7 }};
+        const b_marked = [_]Case{.{ .needle = "{d}", .ty = .string, .mods = M.placeholder, .len = 3 }};
+        if (a_first) {
+            try check(try tokens(&w, a_file, a_text, .utf16, null), a_text, .utf16, &a_quiet);
+            try check(try tokens(&w, b_file, b_text, .utf16, null), b_text, .utf16, &b_marked);
+        } else {
+            try check(try tokens(&w, b_file, b_text, .utf16, null), b_text, .utf16, &b_marked);
+            try check(try tokens(&w, a_file, a_text, .utf16, null), a_text, .utf16, &a_quiet);
+        }
+    }
+}

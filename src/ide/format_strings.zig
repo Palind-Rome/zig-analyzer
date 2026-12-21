@@ -8,6 +8,10 @@
 //! the same way). A string literal is a format string when it is such an argument at a call:
 //! the literal itself, or an operand of `++`. A string that reaches a call only through a
 //! declaration (`const f = "{d}"; print(f, ...)`) is not marked.
+//!
+//! The result depends on the compilation: `std.options.logFn` comes from the root module, and a
+//! shared file can resolve its imports differently in each compilation. A call is analyzed in the
+//! compilation of the file that makes it.
 
 const std = @import("std");
 const engine = @import("../db/engine.zig");
@@ -18,12 +22,18 @@ const Body = @import("../hir/Body.zig");
 const context = @import("context.zig");
 const queries = @import("../sema/queries.zig");
 const FileId = @import("../base/Vfs.zig").FileId;
+const Index = @import("../sema/InternPool.zig").Index;
 
 /// Bit `i`: parameter `i` of the function is a format parameter (only the first 32 parameters,
 /// as with the parameter bits of function types)
 pub const Params = struct {
     pub const kind: engine.Kind = .derived;
-    pub const Key = database.hir.OwnerKey;
+    pub const Key = struct {
+        owner: database.hir.OwnerKey,
+        /// The compilation the function is analyzed in, as `queries.rootInst` gives it: null for
+        /// the compilation of its own file
+        inst: ?Index = null,
+    };
     pub const Value = u32;
     /// Within a cycle of mutually calling functions, a read of a function in the cycle only adds
     /// the parameters it forwards to
@@ -33,7 +43,9 @@ pub const Params = struct {
         var scratch: std.heap.ArenaAllocator = .init(ctx.db.gpa);
         defer scratch.deinit();
         var r: Resolver = .{ .ctx = ctx, .arena = scratch.allocator() };
-        return formatParams(&r, key);
+        const scope = try queries.enterContext(&r, key.owner.file, key.inst);
+        defer scope.leave();
+        return formatParams(&r, key.owner, key.inst);
     }
 
     pub fn cycleFallback(_: Key) Value {
@@ -49,7 +61,7 @@ fn bit(i: usize) u32 {
     return if (i < 32) @as(u32, 1) << @intCast(i) else 0;
 }
 
-fn formatParams(r: *Resolver, key: database.hir.OwnerKey) resolve.Error!u32 {
+fn formatParams(r: *Resolver, key: database.hir.OwnerKey, inst: ?Index) resolve.Error!u32 {
     const tree = try r.itemTree(key.file);
     const index = tree.itemOf(key.item) orelse return 0;
     if (tree.items[index].kind != .@"fn") return 0;
@@ -70,9 +82,10 @@ fn formatParams(r: *Resolver, key: database.hir.OwnerKey) resolve.Error!u32 {
         for (call.args, 0..) |arg, j| {
             const forwarded = try forwardedParams(r, key.file, index, body, arg) & comptime_params & ~found;
             if (forwarded == 0) continue;
-            if (at == null) at = try memberAt(r, key, index, body) orelse return found;
+            if (at == null) at = try memberAt(r, key, index, body, inst) orelse return found;
             const target = try calledFunction(r, at.?, call.callee) orelse continue;
-            if (try r.ctx.get(Params, target.key) & bit(j + @intFromBool(target.bound)) != 0) found |= forwarded;
+            const params = try r.ctx.get(Params, .{ .owner = target.key, .inst = try queries.rootInst(r, target.key.file, inst) });
+            if (params & bit(j + @intFromBool(target.bound)) != 0) found |= forwarded;
         }
     }
     return found;
@@ -103,7 +116,7 @@ fn forwardedParams(r: *Resolver, file: FileId, item: u32, body: *const Body, e: 
     }
 }
 
-fn memberAt(r: *Resolver, key: database.hir.OwnerKey, item: u32, body: *const Body) resolve.Error!?context.At {
+fn memberAt(r: *Resolver, key: database.hir.OwnerKey, item: u32, body: *const Body, inst: ?Index) resolve.Error!?context.At {
     const node = (try r.ctx.get(database.syntax.FileAstIdMap, key.file)).get(key.item) orelse return null;
     return .{
         .file = key.file,
@@ -111,15 +124,15 @@ fn memberAt(r: *Resolver, key: database.hir.OwnerKey, item: u32, body: *const Bo
         .node = node,
         .owner = key,
         .body = body,
-        .res = try r.ctx.get(database.sema.Infer, .{ .owner = key, .mode = .full }),
+        .res = try r.ctx.get(database.sema.Infer, .{ .owner = key, .mode = .full, .inst = inst }),
         .rel = 0,
         .ip = r.ctx.db.env.ip,
     };
 }
 
-/// `key` is `print` of `std.Io.Writer` in the standard library of the compilation of its file
+/// `key` is `print` of `std.Io.Writer` in the standard library of the current compilation
 fn isWriterPrint(r: *Resolver, key: database.hir.OwnerKey) resolve.Error!bool {
-    const std_root = try r.ctx.get(database.ModuleGraph.StdRoot, try r.fileContext(key.file)) orelse return false;
+    const std_root = try r.ctx.get(database.ModuleGraph.StdRoot, r.context) orelse return false;
     var ns: resolve.Namespace = .{ .file = std_root, .container = 0 };
     for ([_][]const u8{ "Io", "Writer" }) |name| {
         const def = try r.memberDef(ns, ns.file, name) orelse return false;
@@ -150,7 +163,10 @@ pub fn literals(body: *const Body, e: Body.ExprId, out: *std.ArrayList(Body.Expr
 /// `j` is argument `j`
 pub fn formatArgs(r: *Resolver, a: context.At, callee_e: Body.ExprId) resolve.Error!u32 {
     const target = try calledFunction(r, a, callee_e) orelse return 0;
-    const params = try r.ctx.get(Params, target.key);
+    // The callee runs in the compilation of the caller's file
+    const c = try queries.contextOf(r, a.file, null);
+    const inst: ?Index = if (c == null or try r.fileContext(target.key.file) == c) null else try r.ctx.db.env.ip.get(.{ .context = c.? });
+    const params = try r.ctx.get(Params, .{ .owner = target.key, .inst = inst });
     return if (target.bound) params >> 1 else params;
 }
 
