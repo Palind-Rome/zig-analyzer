@@ -52,6 +52,8 @@ pub const Modifier = struct {
     pub const unused: u32 = 1 << 4;
     pub const global: u32 = 1 << 5;
     pub const escape: u32 = 1 << 6;
+    pub const generic: u32 = 1 << 7;
+    pub const typeFunction: u32 = 1 << 8;
 };
 
 pub const legend: types.SemanticTokensLegend = .{
@@ -62,7 +64,7 @@ pub const legend: types.SemanticTokensLegend = .{
         const final = out;
         break :blk &final;
     },
-    .tokenModifiers = &.{ "declaration", "readonly", "documentation", "defaultLibrary", "unused", "global", "escape" },
+    .tokenModifiers = &.{ "declaration", "readonly", "documentation", "defaultLibrary", "unused", "global", "escape", "generic", "typeFunction" },
 };
 
 pub const Options = struct {
@@ -214,7 +216,10 @@ const Builder = struct {
         const symbol = try symbol_kind.ofDecl(b.r, key.file, index);
         // ItemTree members are all container-level
         const global = b.options.global_var and (try b.r.itemTree(key.file)).items[index].kind == .@"var";
-        const c: Class = .{ .type = tokenType(symbol.kind), .mods = (if (symbol.readonly) Modifier.readonly else 0) | (if (global) Modifier.global else 0) };
+        var c: Class = .{ .type = tokenType(symbol.kind), .mods = (if (symbol.readonly) Modifier.readonly else 0) | (if (global) Modifier.global else 0) };
+        if (symbol.kind == .function or symbol.kind == .method) {
+            c.mods |= try b.fnMods((try b.r.ctx.get(database.sema.DeclType, .{ .owner = key })).ty);
+        }
         try b.classes.put(b.r.arena, key, c);
         return c;
     }
@@ -225,6 +230,12 @@ const Builder = struct {
         // current position must not be written back, as it would pollute other instances.
         if (dependsOnType(c) and !seed.wanted(b.r.ctx.db.env.ip, tv)) {
             return try b.valueClass(tv, c.type, c.mods);
+        }
+        // A function in a generic container is generic in an instance whose parameter or return
+        // types become comptime-only (`List(type).append`). A function generic in its declaration
+        // is generic in every instance, so the concrete type only adds modifiers.
+        if ((c.type == .function or c.type == .method) and !seed.wanted(b.r.ctx.db.env.ip, tv)) {
+            return .{ .type = c.type, .mods = c.mods | try b.fnMods(tv.ty) };
         }
         return c;
     }
@@ -254,12 +265,18 @@ const Builder = struct {
     /// A value that is neither a type nor a function gets `fallback` (see `symbol_kind.ofValue`)
     fn valueClass(b: *Builder, tv: InternPool.TypedValue, fallback: TokenType, mods: u32) resolve.Error!Class {
         const kind = try symbol_kind.ofValue(b.r, tv, .variable);
-        return .{ .type = if (kind == .variable) fallback else tokenType(kind), .mods = mods };
+        return .{ .type = if (kind == .variable) fallback else tokenType(kind), .mods = mods | if (kind == .function) try b.fnMods(tv.ty) else 0 };
     }
 
     fn bindingClass(b: *Builder, binding: Body.Binding, tv: InternPool.TypedValue) resolve.Error!Class {
         const symbol = try symbol_kind.ofBinding(b.r, binding, tv);
-        return .{ .type = tokenType(symbol.kind), .mods = if (symbol.readonly) Modifier.readonly else 0 };
+        return .{ .type = tokenType(symbol.kind), .mods = (if (symbol.readonly) Modifier.readonly else 0) | if (symbol.kind == .function) try b.fnMods(tv.ty) else 0 };
+    }
+
+    /// `generic` and `typeFunction` of a function of type `ty`
+    fn fnMods(b: *Builder, ty: InternPool.Index) resolve.Error!u32 {
+        const traits = try symbol_kind.fnTraits(b.r, ty);
+        return (if (traits.generic) Modifier.generic else 0) | (if (traits.type_function) Modifier.typeFunction else 0);
     }
 
     fn defClass(b: *Builder, def: resolve.Def, tv: InternPool.TypedValue, owner: OwnerKey, body: *const Body, res: *const infer.Result) resolve.Error!Class {
@@ -401,7 +418,7 @@ const Builder = struct {
                             // A namespace member of actual function type may lack a member
                             // record; callable fields on values remain property.
                             .container_type => if (b.r.ctx.db.env.ip.key(tv.ty) == .fn_type) {
-                                break :blk .{ .type = .function };
+                                break :blk .{ .type = .function, .mods = try b.fnMods(tv.ty) };
                             },
                             .error_set_type, .inferred_error_set => {
                                 if (try queries.errorSetMembers(b.r, ty)) |names| {

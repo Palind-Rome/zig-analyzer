@@ -813,8 +813,8 @@ test "semantic tokens search no call sites where the class cannot depend on the 
     try check(data, text, .utf16, &.{
         .{ .needle = "T: type", .ty = .typeParameter, .mods = M.declaration | M.readonly },
         .{ .needle = "T);", .ty = .typeParameter, .mods = M.readonly },
-        .{ .needle = "helper(size)", .ty = .function },
-        .{ .needle = "put(size)", .ty = .method },
+        .{ .needle = "helper(size)", .ty = .function, .mods = M.generic },
+        .{ .needle = "put(size)", .ty = .method, .mods = M.generic },
     });
     try testing.expectEqual(@as(u64, 0), w.db.executions(seed.Query));
     try testing.expectEqual(@as(u64, 0), w.db.executions(seed.Instances));
@@ -1155,7 +1155,7 @@ test "semantic partial tokens are the full tokens without syntactic classes in f
         .{ .needle = "length(self", .ty = .method, .mods = M.declaration },
         .{ .needle = "Color =", .ty = .@"enum", .mods = M.declaration | M.readonly },
         .{ .needle = "red,", .ty = .enumMember, .mods = M.declaration },
-        .{ .needle = "pick(", .ty = .function, .mods = M.declaration },
+        .{ .needle = "pick(", .ty = .function, .mods = M.declaration | M.generic },
         .{ .needle = "T:", .ty = .typeParameter, .mods = M.declaration | M.readonly },
         .{ .needle = "value:", .ty = .parameter, .mods = M.declaration | M.readonly },
         .{ .needle = "helper()", .ty = .function },
@@ -1402,4 +1402,129 @@ test "semantic tokens split valid escape sequences out of string and character l
     // Escapes are syntactic and left to the editor in partial mode
     const partial = try tokensWith(&w, file, text, .utf16, null, .{ .partial = true });
     try testing.expectEqual(null, tokenAt(partial, offsets.offsetToPosition(text, std.mem.indexOf(u8, text, "\\t").?, .utf16)));
+}
+
+test "semantic tokens mark generic functions as the compiler does and functions returning type" {
+    const text =
+        \\fn plain(x: u32) u32 {
+        \\    return x;
+        \\}
+        \\fn GenericType(comptime args: anytype) type {
+        \\    return struct {
+        \\        pub const input = args;
+        \\    };
+        \\}
+        \\fn Make() type {
+        \\    return struct {};
+        \\}
+        \\fn identity(comptime T: type, x: T) T {
+        \\    return x;
+        \\}
+        \\fn takesAny(x: anytype) void {
+        \\    _ = x;
+        \\}
+        \\fn takesType(T: type) void {
+        \\    _ = T;
+        \\}
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        item: T,
+        \\        fn get(self: Self) T {
+        \\            return self.item;
+        \\        }
+        \\    };
+        \\}
+        \\const S = struct {
+        \\    fn sized(self: S, comptime n: u32) [n]u8 {
+        \\        _ = self;
+        \\        return undefined;
+        \\    }
+        \\    fn simple(self: S) void {
+        \\        _ = self;
+        \\    }
+        \\};
+        \\const alias = GenericType;
+        \\fn Items(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        fn make(self: Self, x: T) void {
+        \\            _ = .{ self, x };
+        \\        }
+        \\    };
+        \\}
+        \\const annotated: *const fn () type = &Make;
+        \\const inferred = &Make;
+        \\fn run() void {
+        \\    _ = plain(1);
+        \\    const T = GenericType(123);
+        \\    _ = T.input;
+        \\    _ = Make();
+        \\    _ = identity(u32, 1);
+        \\    takesAny(1);
+        \\    takesType(u8);
+        \\    const s: S = .{};
+        \\    _ = s.sized(2);
+        \\    s.simple();
+        \\    const l: List(u32) = .{ .item = 1 };
+        \\    _ = l.get();
+        \\    _ = alias(1);
+        \\    const local = GenericType;
+        \\    _ = local(2);
+        \\    const types: Items(type) = .{};
+        \\    types.make(u8);
+        \\    const ints: Items(u8) = .{};
+        \\    ints.make(1);
+        \\    _ = annotated();
+        \\    _ = inferred();
+        \\}
+    ;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const file = (try w.add("/p/main.zig", text)).file;
+    const D = M.declaration;
+    const G = M.generic;
+    const TF = M.generic | M.typeFunction;
+    const cases = [_]Case{
+        .{ .needle = "plain(x", .ty = .function, .mods = D },
+        .{ .needle = "plain(1", .ty = .function },
+        // Returning `type`, a comptime-only type, makes a function generic
+        .{ .needle = "GenericType(comptime", .ty = .function, .mods = D | TF },
+        .{ .needle = "GenericType(123", .ty = .function, .mods = TF },
+        .{ .needle = "Make() type", .ty = .function, .mods = D | TF },
+        .{ .needle = "Make();", .ty = .function, .mods = TF },
+        .{ .needle = "identity(comptime", .ty = .function, .mods = D | G },
+        .{ .needle = "identity(u32", .ty = .function, .mods = G },
+        .{ .needle = "takesAny(x", .ty = .function, .mods = D | G },
+        .{ .needle = "takesAny(1", .ty = .function, .mods = G },
+        // A parameter of comptime-only type is comptime without the keyword
+        .{ .needle = "takesType(T", .ty = .function, .mods = D | G },
+        .{ .needle = "takesType(u8", .ty = .function, .mods = G },
+        .{ .needle = "sized(self", .ty = .method, .mods = D | G },
+        .{ .needle = "sized(2", .ty = .method, .mods = G },
+        .{ .needle = "simple(self", .ty = .method, .mods = D },
+        .{ .needle = "simple();", .ty = .method },
+        // Types that depend on the parameters of an enclosing function do not make it generic
+        .{ .needle = "get(self", .ty = .method, .mods = D },
+        .{ .needle = "get();", .ty = .method },
+        .{ .needle = "alias =", .ty = .function, .mods = D | M.readonly | TF },
+        .{ .needle = "alias(1", .ty = .function, .mods = M.readonly | TF },
+        .{ .needle = "local =", .ty = .function, .mods = D | M.readonly | TF },
+        .{ .needle = "local(2", .ty = .function, .mods = M.readonly | TF },
+        // An instance with a comptime-only parameter type is generic
+        .{ .needle = "make(self", .ty = .method, .mods = D },
+        .{ .needle = "make(u8", .ty = .method, .mods = G },
+        .{ .needle = "make(1", .ty = .method },
+        // A pointer to a function has the traits of the function
+        .{ .needle = "annotated:", .ty = .function, .mods = D | M.readonly | TF },
+        .{ .needle = "annotated()", .ty = .function, .mods = M.readonly | TF },
+        .{ .needle = "inferred =", .ty = .function, .mods = D | M.readonly | TF },
+        .{ .needle = "inferred()", .ty = .function, .mods = M.readonly | TF },
+    };
+    try check(try tokens(&w, file, text, .utf16, null), text, .utf16, &cases);
+    try check(try tokensWith(&w, file, text, .utf16, null, .{ .partial = true }), text, .utf16, &cases);
+    try check(try tokens(&w, file, text, .utf16, needleRange(text, "GenericType(123", .utf16)), text, .utf16, &.{
+        .{ .needle = "GenericType(123", .ty = .function, .mods = TF },
+    });
 }
