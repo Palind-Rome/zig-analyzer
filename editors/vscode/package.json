@@ -57,6 +57,14 @@
       {
         "id": "escape",
         "description": "Escape sequences in string and character literals"
+      },
+      {
+        "id": "generic",
+        "description": "Generic functions: comptime parameters, or generic or comptime-only parameter or return types"
+      },
+      {
+        "id": "typeFunction",
+        "description": "Functions whose return type is `type`"
       }
     ],
     "semanticTokenScopes": [
