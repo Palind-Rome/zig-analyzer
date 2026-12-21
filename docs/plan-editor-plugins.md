@@ -34,7 +34,7 @@ These facts constrain every integration and are the baseline of the research.
   it; otherwise (and always outside the workspace folders) native OS watchers. No client is
   required to watch files.
 - Semantic tokens: only standard token types and modifiers, plus the custom modifiers `global`,
-  `escape`, `generic`, and `typeFunction`; full, delta, and range requests.
+  `escape`, `generic`, `typeFunction`, and `placeholder`; full, delta, and range requests.
 - Custom requests: `zig-analyzer/status`, `zig-analyzer/fileStatus`, `zig-analyzer/packages`,
   `zig-analyzer/syntaxTree`, `zig-analyzer/moduleGraph`, `zig-analyzer/reloadWorkspace` (and
   `zig-analyzer/waitIdle`, used by tests). `workspace/executeCommand` runs

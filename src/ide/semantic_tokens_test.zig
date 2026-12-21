@@ -1528,3 +1528,209 @@ test "semantic tokens mark generic functions as the compiler does and functions 
         .{ .needle = "GenericType(123", .ty = .function, .mods = TF },
     });
 }
+
+test "semantic tokens mark placeholders and doubled braces in strings that reach std.Io.Writer.print" {
+    // Each constant mentions the previous one twice: following every mention would visit 2^40
+    // initializers
+    const chain_fn = comptime blk: {
+        var out: []const u8 = "fn chain(comptime f: []const u8) void {\n    const x0 = \"\";\n";
+        for (1..41) |i| out = out ++ std.fmt.comptimePrint("    const x{d} = x{d} ++ x{d};\n", .{ i, i - 1, i - 1 });
+        break :blk out ++ "    std.debug.print(f ++ x40, .{});\n}";
+    };
+    const text =
+        \\const std = @import("std");
+        \\fn wrap(comptime f: []const u8, args: anytype) void {
+        \\    std.debug.print(f, args);
+        \\}
+        \\fn line(comptime f: []const u8, args: anytype) void {
+        \\    const with_prefix = "> " ++ f;
+        \\    const full = with_prefix ++ "\n";
+        \\    std.debug.print(full, args);
+        \\}
+        \\fn flip(comptime a: []const u8, comptime b: []const u8, n: u32) void {
+        \\    if (n > 0) flip(b, a, n - 1) else std.debug.print(a, .{});
+        \\}
+        \\fn countdown(comptime f: []const u8, n: u32) void {
+        \\    if (n > 0) countdown(f, n - 1) else wrap(f, .{n});
+        \\}
+        \\fn print(comptime f: []const u8) void {
+        \\    _ = f;
+        \\}
+        \\const Point = struct {
+        \\    x: u32,
+        \\    pub fn format(p: Point, w: *std.Io.Writer) void {
+        \\        w.print("({d})", .{p.x});
+        \\    }
+        \\};
+        \\test {
+        \\    std.debug.print("hello {d} {{x}} \n", .{1});
+        \\    std.log.info("a {s}" ++ " b {any:>4}", .{ "x", 2 });
+        \\    wrap(
+        \\        \\multi {d}
+        \\    , .{1});
+        \\    countdown("count {d}", 2);
+        \\    line("line {d}", .{1});
+        \\    std.debug.notFormat("not {d}");
+        \\    print("local {d}");
+        \\    const s = "decl {d}";
+        \\    std.debug.print(s, .{1});
+        \\    _ = "{d}";
+        \\    std.debug.print("unmatched } {", .{});
+        \\    std.debug.print("open {a {b \t", .{});
+        \\    flip("plain", "flip {d}", 1);
+        \\    chain("chain {d}");
+        \\}
+        \\
+    ++ chain_fn;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const f = try w.fixture("//- /p/main.zig module:main\n" ++ text ++
+        \\
+        \\//- /zig/std/std.zig std
+        \\pub const Io = @import("Io.zig");
+        \\pub const debug = @import("debug.zig");
+        \\pub const log = @import("log.zig");
+        \\//- /zig/std/Io.zig std
+        \\pub const Writer = @import("Io/Writer.zig");
+        \\//- /zig/std/Io/Writer.zig std
+        \\const Writer = @This();
+        \\end: usize = 0,
+        \\pub fn print(w: *Writer, comptime fmt: []const u8, args: anytype) void {
+        \\    _ = .{ w, fmt, args };
+        \\}
+        \\//- /zig/std/debug.zig std
+        \\const std = @import("std");
+        \\pub fn print(comptime fmt: []const u8, args: anytype) void {
+        \\    var w: std.Io.Writer = .{};
+        \\    w.print(fmt, args);
+        \\}
+        \\pub fn notFormat(comptime s: []const u8) void {
+        \\    _ = s;
+        \\}
+        \\//- /zig/std/log.zig std
+        \\const std = @import("std");
+        \\pub fn info(comptime format: []const u8, args: anytype) void {
+        \\    log(format ++ "\n", args);
+        \\}
+        \\fn log(comptime format: []const u8, args: anytype) void {
+        \\    options.logFn("info: " ++ format, args);
+        \\}
+        \\const Options = struct {
+        \\    logFn: fn (comptime []const u8, anytype) void = std.debug.print,
+        \\};
+        \\const options: Options = .{};
+    );
+    const file = f.file("/p/main.zig");
+    const P = M.placeholder;
+    const E = M.escape;
+    const cases = [_]Case{
+        .{ .needle = "{d})\"", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{d} {{", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{s}\"", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{any:>4}", .ty = .string, .mods = P, .len = 8 },
+        .{ .needle = "{d}\n", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{d}\", 2", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{d}\", .{1});\n    std.debug.notFormat", .ty = .string, .mods = P, .len = 3 },
+    };
+    const full = try tokens(&w, file, text, .utf16, null);
+    try check(full, text, .utf16, &cases);
+    try check(full, text, .utf16, &.{
+        .{ .needle = "\"hello ", .ty = .string, .len = 7 },
+        .{ .needle = " {{x", .ty = .string, .len = 1 },
+        .{ .needle = "{{x", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "x}}", .ty = .string, .len = 1 },
+        .{ .needle = "}} \\n", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "\\n\", .{1}", .ty = .string, .mods = E, .len = 2 },
+        .{ .needle = "\\\\multi", .ty = .string, .len = 8 },
+        // Strings that do not reach a format parameter at the call are plain strings
+        .{ .needle = "\"not {d}\"", .ty = .string, .len = 9 },
+        .{ .needle = "\"local {d}\"", .ty = .string, .len = 11 },
+        .{ .needle = "\"decl {d}\"", .ty = .string, .len = 10 },
+        .{ .needle = "\"{d}\";", .ty = .string, .len = 5 },
+        // Unmatched braces are compile errors and stay part of the string
+        .{ .needle = "\"unmatched } {\"", .ty = .string, .len = 15 },
+        // Unmatched opening braces stay part of the string, and later escapes are still found
+        .{ .needle = "\"open {a {b ", .ty = .string, .len = 12 },
+        .{ .needle = "\\t\", .{});", .ty = .string, .mods = E, .len = 2 },
+        // A recursive call that swaps its parameters still forwards both
+        .{ .needle = "{d}\", 1);", .ty = .string, .mods = P, .len = 3 },
+        .{ .needle = "{d}\");\n}", .ty = .string, .mods = P, .len = 3 },
+    });
+    // Placeholders need analysis and are sent in partial mode, without the rest of the string
+    const partial = try tokensWith(&w, file, text, .utf16, null, .{ .partial = true });
+    try check(partial, text, .utf16, &cases);
+    try testing.expectEqual(null, tokenAt(partial, offsets.offsetToPosition(text, std.mem.indexOf(u8, text, "{{x").?, .utf16)));
+    try testing.expectEqual(null, tokenAt(partial, offsets.offsetToPosition(text, std.mem.indexOf(u8, text, "\"hello").?, .utf16)));
+    // A range that covers only the literal still finds the call
+    try check(try tokens(&w, file, text, .utf16, needleRange(text, "{any:>4}", .utf16)), text, .utf16, &.{
+        .{ .needle = "{any:>4}", .ty = .string, .mods = P, .len = 8 },
+    });
+}
+
+test "semantic format strings follow the compilation of the calling file" {
+    // A root `std_options.logFn` in one compilation must not decide the format strings of another
+    const a_text =
+        \\const std = @import("std");
+        \\pub const std_options: std.Options = .{ .logFn = quiet };
+        \\fn quiet(comptime format: []const u8, args: anytype) void {
+        \\    _ = .{ format, args };
+        \\}
+        \\test {
+        \\    std.log.info("a {d}", .{1});
+        \\}
+    ;
+    const b_text =
+        \\const std = @import("std");
+        \\test {
+        \\    std.log.info("b {d}", .{1});
+        \\}
+    ;
+    inline for (.{ true, false }) |a_first| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const f = try w.fixture("//- /p/a.zig module:a\n" ++ a_text ++ "\n//- /p/b.zig module:b\n" ++ b_text ++
+            \\
+            \\//- /zig/std/std.zig std
+            \\const root = @import("root");
+            \\pub const Io = @import("Io.zig");
+            \\pub const debug = @import("debug.zig");
+            \\pub const log = @import("log.zig");
+            \\pub const Options = struct {
+            \\    logFn: fn (comptime []const u8, anytype) void = debug.print,
+            \\};
+            \\pub const options: Options = if (@hasDecl(root, "std_options")) root.std_options else .{};
+            \\//- /zig/std/Io.zig std
+            \\pub const Writer = @import("Io/Writer.zig");
+            \\//- /zig/std/Io/Writer.zig std
+            \\const Writer = @This();
+            \\end: usize = 0,
+            \\pub fn print(w: *Writer, comptime fmt: []const u8, args: anytype) void {
+            \\    _ = .{ w, fmt, args };
+            \\}
+            \\//- /zig/std/debug.zig std
+            \\const std = @import("std");
+            \\pub fn print(comptime fmt: []const u8, args: anytype) void {
+            \\    var w: std.Io.Writer = .{};
+            \\    w.print(fmt, args);
+            \\}
+            \\//- /zig/std/log.zig std
+            \\const std = @import("std");
+            \\pub fn info(comptime format: []const u8, args: anytype) void {
+            \\    std.options.logFn(format, args);
+            \\}
+        );
+        const a_file = f.file("/p/a.zig");
+        const b_file = f.file("/p/b.zig");
+        const a_quiet = [_]Case{.{ .needle = "\"a {d}\"", .ty = .string, .len = 7 }};
+        const b_marked = [_]Case{.{ .needle = "{d}", .ty = .string, .mods = M.placeholder, .len = 3 }};
+        if (a_first) {
+            try check(try tokens(&w, a_file, a_text, .utf16, null), a_text, .utf16, &a_quiet);
+            try check(try tokens(&w, b_file, b_text, .utf16, null), b_text, .utf16, &b_marked);
+        } else {
+            try check(try tokens(&w, b_file, b_text, .utf16, null), b_text, .utf16, &b_marked);
+            try check(try tokens(&w, a_file, a_text, .utf16, null), a_text, .utf16, &a_quiet);
+        }
+    }
+}

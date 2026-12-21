@@ -24,6 +24,7 @@ pub const ide = struct {
     pub const lint = @import("ide/lint.zig");
     pub const completion = @import("ide/completion.zig");
     pub const format = @import("ide/format.zig");
+    pub const format_strings = @import("ide/format_strings.zig");
 };
 
 const Vfs = @import("base/Vfs.zig");
@@ -117,4 +118,5 @@ pub const Db = engine.Engine(*const Env, &.{
     ide.unused.Query,
     ide.lint.Query,
     ide.completion.CallParams,
+    ide.format_strings.Params,
 });
