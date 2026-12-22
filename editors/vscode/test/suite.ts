@@ -39,6 +39,16 @@ function hintLabel(h: vscode.InlayHint): string {
   return typeof h.label === "string" ? h.label : h.label.map((p) => p.value).join("");
 }
 
+/** The document text after typing Enter at the end of the one-line Zig document `before` */
+async function enterText(before: string, after: string): Promise<string> {
+  const doc = await vscode.workspace.openTextDocument({ language: "zig", content: before });
+  const editor = await vscode.window.showTextDocument(doc);
+  const end = new vscode.Position(0, before.length);
+  editor.selection = new vscode.Selection(end, end);
+  await vscode.commands.executeCommand("type", { text: "\n" });
+  return poll(async () => doc.getText(), (text) => text === after, 1000);
+}
+
 export async function run(): Promise<void> {
   const root = vscode.workspace.workspaceFolders![0].uri;
   const uri = (rel: string) => vscode.Uri.joinPath(root, rel);
@@ -54,6 +64,21 @@ export async function run(): Promise<void> {
   const doc = await vscode.workspace.openTextDocument(main);
   await vscode.window.showTextDocument(doc);
   check(doc.languageId === "zig", "language is zig");
+
+  const enters: [string, string][] = [
+    ["// comment", "// comment\n// "],
+    ["/// doc", "/// doc\n/// "],
+    ["//! doc", "//! doc\n//! "],
+    ["//// plain", "//// plain\n// "],
+    ["\\\\multiline", "\\\\multiline\n\\\\"],
+    ["  // indented", "  // indented\n  // "],
+    ["foo(); // trailing", "foo(); // trailing\n"],
+    ["const s = \\\\inline", "const s = \\\\inline\n"],
+  ];
+  for (const [before, after] of enters) {
+    const actual = await enterText(before, after);
+    check(actual === after, `Enter on ${JSON.stringify(before)} (${JSON.stringify(actual)})`);
+  }
 
   const api = await vscode.extensions.getExtension<Api>("jinzhongjia.zig-analyzer")!.activate();
   const client = await poll(async () => api.client(), (c) => c?.isRunning());
