@@ -163,16 +163,154 @@
           (should-not eglot-server-programs))
       (zig-analyzer-mode -1))))
 
-(ert-deftest zig-analyzer-display-json-and-text ()
-  (cl-letf (((symbol-function 'pop-to-buffer) #'identity))
-    (let ((buffer (zig-analyzer--display "test" '(:a 1 :b ["x"]))))
-      (with-current-buffer buffer
-        (should (derived-mode-p 'special-mode))
-        (should (string-match-p "\"a\"" (buffer-string)))
-        (should (string-match-p "\"x\"" (buffer-string)))))
-    (let ((buffer (zig-analyzer--display "tree" "root\n  child\n")))
-      (with-current-buffer buffer
-        (should (equal (buffer-string) "root\n  child\n"))))))
+(defun zig-analyzer-test--view (kind result &optional source)
+  "Return the view buffer of RESULT for the request KIND."
+  (cl-letf (((symbol-function 'jsonrpc-request) (lambda (&rest _) result)))
+    (zig-analyzer--view-open 'server kind "test" nil source)))
+
+(defun zig-analyzer-test--line-target (buffer text)
+  "Return the target of the first line of BUFFER that contains TEXT."
+  (with-current-buffer buffer
+    (goto-char (point-min))
+    (should (search-forward text nil t))
+    (get-text-property (line-beginning-position) 'zig-analyzer-target)))
+
+(ert-deftest zig-analyzer-view-file-status ()
+  (let* ((default-directory "/work/app/")
+         (buffer (zig-analyzer-test--view
+                  'fileStatus
+                  '(:path "/work/app/src/main.zig" :origin "workspace" :context "project"
+                    :open t :modules ["/work/app/src/main.zig" "std" ""]
+                    :projects [(:root "/work/app" :last_build nil)]
+                    :single_file_roots []))))
+    (with-current-buffer buffer
+      (should (derived-mode-p 'zig-analyzer-view-mode))
+      (should (equal (buffer-string)
+                     (concat "File               src/main.zig\n"
+                             "Origin             workspace\n"
+                             "Context            project\n"
+                             "Open               yes\n"
+                             "Modules            src/main.zig\n"
+                             "                   std\n"
+                             "                   (generated, path not known yet)\n"
+                             "Projects           /work/app  no build yet\n"
+                             "Single-file roots  none\n")))
+      (should (eq (get-text-property 1 'font-lock-face) 'font-lock-keyword-face)))
+    (should (equal (zig-analyzer-test--line-target buffer "File")
+                   '(:file "/work/app/src/main.zig")))
+    (should-not (zig-analyzer-test--line-target buffer "std"))))
+
+(ert-deftest zig-analyzer-view-module-graph ()
+  (let* ((default-directory "/work/app/")
+         (buffer (zig-analyzer-test--view
+                  'moduleGraph
+                  '(:std_root "/zig/lib/std"
+                    :modules [(:root "/work/app/src/main.zig" :builtin nil :files 2
+                               :imports [(:name "std" :module 4294967295)
+                                         (:name "lib" :module 1)])
+                              (:root "/work/app/src/lib.zig" :files 1 :imports [])]))))
+    (with-current-buffer buffer
+      (should (string-match-p "^\\[0\\] src/main\\.zig  2 files$" (buffer-string)))
+      (should (string-match-p "^    import lib → \\[1\\] src/lib\\.zig$" (buffer-string)))
+      (should (string-match-p "^    import std → std$" (buffer-string)))
+      (should (string-match-p "^\\[1\\] src/lib\\.zig  1 file$" (buffer-string)))
+      ;; An import leads to the line of its module
+      (goto-char (point-min))
+      (search-forward "import lib")
+      (zig-analyzer-view-follow)
+      (should (looking-at-p "\\[1\\] src/lib\\.zig")))))
+
+(ert-deftest zig-analyzer-view-packages ()
+  (let* ((default-directory "/work/app/")
+         (buffer (zig-analyzer-test--view
+                  'packages
+                  '(:projects
+                    [(:root "/work/app" :manifest "/work/app/build.zig.zon" :name "app"
+                      :version "0.1.0" :fingerprint "0x1" :minimum_zig_version nil
+                      :paths [""] :parse_error nil
+                      :dependencies
+                      [(:name "zlib" :kind "url" :url "https://example.com/z.tar.gz"
+                        :hash "z-1" :lazy :json-false :exists t :root "/cache/z"
+                        :manifest nil :build_zig "/cache/z/build.zig")
+                       (:name "local" :kind "path" :path "../local" :hash nil
+                        :lazy nil :exists :json-false)])]))))
+    (with-current-buffer buffer
+      (should (string-match-p "^Name                 app$" (buffer-string)))
+      (should (string-match-p "^Minimum Zig version  none$" (buffer-string)))
+      (should (string-match-p "^Paths                \\[every file\\]$" (buffer-string)))
+      (should (string-match-p "^Dependencies \\[2\\]:$" (buffer-string)))
+      (should (string-match-p
+               "^  Dependency  Kind  Source                        Hash  Lazy  State$"
+               (buffer-string)))
+      (should (string-match-p
+               "^  zlib        url   https://example.com/z.tar.gz  z-1   no    present$"
+               (buffer-string)))
+      (should (string-match-p
+               "^  local       path  \\.\\./local                      -     -     missing$"
+               (buffer-string))))
+    (should (equal (zig-analyzer-test--line-target buffer "  zlib")
+                   '(:file "/cache/z/build.zig")))
+    (should-not (zig-analyzer-test--line-target buffer "  local")))
+  (with-current-buffer (zig-analyzer-test--view 'packages '(:projects []))
+    (should (equal (buffer-string) "No workspace root has a build.zig.zon\n"))))
+
+(ert-deftest zig-analyzer-view-status ()
+  (with-current-buffer
+      (zig-analyzer-test--view
+       'status
+       '(:version "0.8.0" :revision 3 :files 10 :writes 2 :deep_verifications 0
+         :max_rss_kb 2048 :heap_bytes 0 :intern_pool_items 5 :intern_pool_bytes 1536
+         :incomplete_causes (:cycle 1 :stack 0) :allocator nil
+         :queries [(:name "b" :executions 1 :hits 0 :cutoffs 0 :total_ms 1.5 :self_ms 1.0
+                    :max_ms 1.5 :memos 1 :keys 1 :bytes 10 :deps 0 :incomplete 0)
+                   (:name "a" :executions 12 :hits 3 :cutoffs 1 :total_ms 20.0 :self_ms 2.0
+                    :max_ms 9.25 :memos 2 :keys 2 :bytes 4096 :deps 7 :incomplete 0)]))
+    (should (string-match-p "^Max RSS             2\\.0 MiB$" (buffer-string)))
+    (should (string-match-p "^Heap                not counted$" (buffer-string)))
+    (should (string-match-p "^InternPool          5 items, 1\\.5 KiB$" (buffer-string)))
+    (should (string-match-p
+             "^Incomplete          1 by cycles, 0 by stack depth, 0 by unavailable tools$"
+             (buffer-string)))
+    ;; Sorted by total time; numeric columns are aligned to the right
+    (should (string-match-p
+             (concat "^  Query  Runs  Hits  Cutoffs  Total ms  Self ms  Max ms  Memos  Keys    Bytes  Deps  Incomplete\n"
+                     "  a        12     3        1     20\\.00     2\\.00    9\\.25      2     2  4\\.0 KiB     7           0\n"
+                     "  b         1     0        0      1\\.50     1\\.00    1\\.50      1     1     10 B     0           0$")
+             (buffer-string)))))
+
+(ert-deftest zig-analyzer-view-syntax-tree ()
+  (let ((source (generate-new-buffer "source.zig")))
+    (unwind-protect
+        (progn
+          (with-current-buffer source
+            (insert "const é = 1;\n"))
+          (let ((view (zig-analyzer-test--view
+                       'syntaxTree
+                       "root@0..14\n  var_decl@0..12\n    identifier@6..8 \"é\"\nerror@13: expected expression\n"
+                       source)))
+            (with-current-buffer view
+              (should (equal (buffer-string)
+                             (concat "root@0..14\n  var_decl@0..12\n"
+                                     "    identifier@6..8 \"é\"\n"
+                                     "error@13: expected expression\n")))
+              ;; Moving to a line highlights its byte range in the source
+              (goto-char (point-min))
+              (forward-line 2)
+              (zig-analyzer--view-show-range)
+              (let ((overlay zig-analyzer--view-overlay))
+                (should (eq (overlay-buffer overlay) source))
+                (should (equal (with-current-buffer source
+                                 (buffer-substring (overlay-start overlay)
+                                                   (overlay-end overlay)))
+                               "é")))
+              (cl-letf (((symbol-function 'pop-to-buffer) #'set-buffer))
+                (zig-analyzer-view-follow))
+              (should (eq (current-buffer) source))
+              (should (looking-at-p "é = 1")))
+            (with-current-buffer view
+              (kill-buffer view))
+            (should-not (with-current-buffer source (overlays-in (point-min) (point-max))))))
+      (kill-buffer source))))
 
 (ert-deftest zig-analyzer-commands-send-requests ()
   (let ((requests nil)
@@ -182,11 +320,17 @@
               ((symbol-function 'jsonrpc-request)
                (lambda (_server method params &rest _)
                  (push (cons method params) requests)
-                 (if (eq method :zig-analyzer/syntaxTree) "tree" '(:ok t))))
+                 (pcase method
+                   (:zig-analyzer/syntaxTree "root@0..0\n")
+                   (:zig-analyzer/status '(:max_rss_kb 0 :heap_bytes 0 :intern_pool_items 0
+                                           :intern_pool_bytes 0 :queries []))
+                   (:zig-analyzer/fileStatus '(:path "/tmp/zig-analyzer-test.zig"))
+                   (_ nil))))
               ((symbol-function 'pop-to-buffer) #'identity)
               ((symbol-function 'message) #'ignore))
       (zig-analyzer-status)
       (zig-analyzer-file-status)
+      (zig-analyzer-packages)
       (zig-analyzer-syntax-tree)
       (zig-analyzer-module-graph)
       (zig-analyzer-reload-workspace))
@@ -196,6 +340,7 @@
       (should (equal (mapcar #'car sent)
                      '(:zig-analyzer/status
                        :zig-analyzer/fileStatus
+                       :zig-analyzer/packages
                        :zig-analyzer/syntaxTree
                        :zig-analyzer/moduleGraph
                        :zig-analyzer/reloadWorkspace)))

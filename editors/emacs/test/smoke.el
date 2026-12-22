@@ -130,9 +130,40 @@
         (zig-analyzer-file-status)
         (with-current-buffer "*zig-analyzer file status*"
           (zig-analyzer-smoke--check
-           (and (string-match-p "\"projects\"" (buffer-string))
-                (string-match-p (regexp-quote dir) (buffer-string)))
+           (and (string-match-p "^File  +src/main\\.zig$" (buffer-string))
+                (string-match-p "^Projects  +.*last build" (buffer-string)))
            "file status view"))
+
+        (zig-analyzer-status)
+        (with-current-buffer "*zig-analyzer status*"
+          (zig-analyzer-smoke--check
+           (and (string-match-p "^Version  +[0-9]" (buffer-string))
+                (string-match-p "^  Query  +Runs" (buffer-string)))
+           "status view"))
+
+        (zig-analyzer-packages)
+        (with-current-buffer "*zig-analyzer packages*"
+          (zig-analyzer-smoke--check
+           (string-match-p "^Manifest  +build\\.zig\\.zon$" (buffer-string))
+           "packages view lists the workspace project"))
+
+        (zig-analyzer-module-graph)
+        (with-current-buffer "*zig-analyzer module graph*"
+          (zig-analyzer-smoke--check
+           (string-match-p "^\\[[0-9]+\\] src/main\\.zig " (buffer-string))
+           "module graph view lists the project root module"))
+
+        (with-current-buffer main-buffer
+          (zig-analyzer-syntax-tree))
+        (with-current-buffer "*zig-analyzer syntax tree*"
+          (goto-char (point-min))
+          (let ((found (re-search-forward "^ *identifier@[0-9]+\\.\\.[0-9]+ \"main\"" nil t)))
+            (zig-analyzer-smoke--check found "syntax tree view")
+            (when found
+              (zig-analyzer-view-follow)
+              (zig-analyzer-smoke--check
+               (and (eq (current-buffer) main-buffer) (looking-at-p "main"))
+               "syntax tree view: RET goes to the source"))))
 
       (ignore-errors (eglot-shutdown server nil 5)))
     (kill-buffer main-buffer)))

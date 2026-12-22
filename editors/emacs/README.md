@@ -95,8 +95,12 @@ in the project root takes precedence over these settings.
 
 ## Commands
 
-`M-x zig-analyzer-status`, `zig-analyzer-file-status`, `zig-analyzer-syntax-tree`, and
-`zig-analyzer-module-graph` open a view with the server's answer; `q` closes it.
+`M-x zig-analyzer-status` (queries and memory), `zig-analyzer-file-status` (how the server treats
+the current file), `zig-analyzer-packages` (the `build.zig.zon` of each workspace root and its
+dependencies), `zig-analyzer-syntax-tree`, and `zig-analyzer-module-graph` open a view of the
+server's answer. In a view, `RET` follows the line at point to its file, module, or source range;
+in the syntax tree, the range of the node at point is highlighted in the source buffer. `g`
+requests the view again and `q` closes it.
 `zig-analyzer-install-server` downloads and installs a checked release,
 `zig-analyzer-reload-workspace` reruns `build.zig` and reloads the projects,
 `zig-analyzer-restart` restarts the server, and `zig-analyzer-show-log` opens the Eglot events
