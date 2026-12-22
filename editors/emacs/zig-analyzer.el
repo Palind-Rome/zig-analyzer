@@ -64,8 +64,9 @@ release in use."
   :group 'zig-analyzer)
 
 (defcustom zig-analyzer-releases-url
-  "https://github.com/jinzhongjia/zig-analyzer/releases"
-  "Release page that `zig-analyzer-install-server' downloads from."
+  "https://releases.zig-analyzer.dev"
+  "Release server that `zig-analyzer-install-server' downloads from.
+It serves `latest/download/<file>' and `download/<tag>/<file>'."
   :type 'string
   :group 'zig-analyzer)
 

@@ -63,8 +63,8 @@ server built from source:
 ```
 
 **M-x zig-analyzer-install-server** asks for the latest release or a tag such as `v0.1.1`, and for
-the `ReleaseSafe` or `ReleaseFast` build. It downloads the release into
-`zig-analyzer-install-directory`, checks the minisign signature of `SHA256SUMS` with
+the `ReleaseSafe` or `ReleaseFast` build. It downloads the release from
+`https://releases.zig-analyzer.dev` into `zig-analyzer-install-directory`, checks the minisign signature of `SHA256SUMS` with
 `zig-analyzer-public-key`, checks that the signature names the release, and checks the SHA-256 of
 the archive before unpacking it. It then restarts the server of the current buffer with the new
 release when `zig-analyzer-executable` is nil. The package installs nothing on its own; only the
