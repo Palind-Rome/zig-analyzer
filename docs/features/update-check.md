@@ -101,9 +101,11 @@ invalid file, and a failed download are silent; the server keeps working.
 | VS Code | `initializeResult.serverInfo.version` | at most once a day, after the server starts | `globalState` remembers the last check and the last reported tag | `zig-analyzer.server.checkUpdates: false` |
 | Neovim | `client.server_info.version` or, only when no client is available, the installed release's directory name | about 5 seconds after the first client attaches; once per session | the session remembers the reported tags | `setup({ check_updates = false })` |
 | Vim | `--version` of the command the plugin starts | about 5 seconds after startup or the first Zig buffer; once per session | the session remembers the reported tags | `let g:zig_analyzer_check_updates = 0` |
+| Emacs | `serverInfo.version` of the Eglot server or, only when no server is available, the installed release's directory name | about 5 seconds after the first zig-analyzer server connects; once per session | the session remembers the reported tags | `(setq zig-analyzer-check-updates nil)` |
 
 A tag is reported once; a newer release is reported again. `:ZigAnalyzer checkUpdates` (Neovim and
-Vim) checks on demand and reports even a tag that was reported before.
+Vim) and `M-x zig-analyzer-check-for-updates` (Emacs) check on demand and report even a tag that
+was reported before.
 
 When a Neovim client has no server version, the manual check reports that the server is
 still starting (`starting`) or, after initialization, that the server reports no version
@@ -116,6 +118,7 @@ still starting (`starting`) or, after initialization, that the server reports no
   install still verifies the release and restarts the server.
 - Neovim: `vim.notify` with the release tag and `:ZigAnalyzer install`.
 - Vim: `echomsg` with the release tag and `:ZigAnalyzer install`.
+- Emacs: an echo area message with the release tag and `M-x zig-analyzer-install-server`.
 
 The message does not replace a server installed by a package manager or built from source by
 itself. A server from `zig-analyzer.server.path` only gets the release notes link; a server from
@@ -132,7 +135,8 @@ binary (see `editors/zed/README.md`). That is the one integration that updates w
 - `updates/test/worker.test.mjs` checks the Worker routes, redirects, caching headers, and errors.
 - `editors/vscode/test/unit.ts` checks the comparison, metadata parsing, and reading it from the
   fake release server.
-- `editors/nvim/test/update.lua` and `editors/vim/test/update.vim` check the same comparison table
-  and the outcomes against `file://` metadata files.
+- `editors/nvim/test/update.lua`, `editors/vim/test/update.vim`, and the Emacs unit tests
+  (`editors/emacs/test/zig-analyzer-test.el`) check the same comparison table and the outcomes
+  against `file://` metadata files.
 - The `updates` CI job runs the tests and bundles the Worker with `wrangler deploy --dry-run`
   without deploying.

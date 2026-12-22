@@ -215,6 +215,7 @@ This only adds the server to `eglot-server-programs'.  Use
   (setq eglot-server-programs
         (cons zig-analyzer--registered-program eglot-server-programs))
   (add-to-list 'project-find-functions #'zig-analyzer--project)
+  (add-hook 'eglot-connect-hook #'zig-analyzer--schedule-update-check)
   (setq-default eglot-workspace-configuration
                 (zig-analyzer--workspace-configuration
                  (default-value 'eglot-workspace-configuration)
@@ -238,6 +239,7 @@ When enabled, register zig-analyzer with Eglot and call `eglot-ensure' in
       (remove-hook hook #'eglot-ensure))
     (setq project-find-functions
           (delete #'zig-analyzer--project project-find-functions))
+    (remove-hook 'eglot-connect-hook #'zig-analyzer--schedule-update-check)
     (setq-default eglot-workspace-configuration
                   (zig-analyzer--without-workspace-configuration
                    (default-value 'eglot-workspace-configuration)))
@@ -1073,6 +1075,227 @@ With WITH-FILE, the request is about the current buffer's file."
   "Show the module graph of the projects of the current server."
   (interactive)
   (zig-analyzer--show 'moduleGraph "module graph"))
+
+;;; Update check
+
+;; The metadata file of the server releases (see docs/features/update-check.md
+;; in the zig-analyzer repository): the package reads it to learn whether a
+;; newer release exists.  It never installs one; `zig-analyzer-install-server'
+;; is the user's choice.
+
+(defcustom zig-analyzer-check-updates t
+  "Whether to check for a newer server release after the server starts.
+The check reads the release metadata once per session, a few seconds after
+the first zig-analyzer server connects, and reports a newer release in the
+echo area.  `zig-analyzer-check-for-updates' checks on demand."
+  :type 'boolean
+  :group 'zig-analyzer)
+
+(defcustom zig-analyzer-update-url
+  "https://releases.zig-analyzer.dev/metadata.json"
+  "Release metadata that the update check reads."
+  :type 'string
+  :group 'zig-analyzer)
+
+(defvar zig-analyzer--update-prompted nil
+  "The release tags reported in this session.")
+
+(defvar zig-analyzer--update-checking nil
+  "Non-nil while an update check is in flight.")
+
+(defvar zig-analyzer--update-scheduled nil
+  "Non-nil once the automatic update check is scheduled.")
+
+(defun zig-analyzer--parse-version (version)
+  "Return (MAJOR MINOR PATCH PRE-RELEASE) of VERSION, or nil.
+A leading `v' and build metadata after `+' are ignored; PRE-RELEASE is the
+list of pre-release identifiers."
+  (let ((v (string-trim version))
+        pre)
+    (when (string-prefix-p "v" v)
+      (setq v (substring v 1)))
+    (when-let* ((plus (string-search "+" v)))
+      (setq v (substring v 0 plus)))
+    (when-let* ((dash (string-search "-" v)))
+      (setq pre (split-string (substring v (1+ dash)) "\\.")
+            v (substring v 0 dash)))
+    (when (string-match "\\`\\([0-9]+\\)\\.\\([0-9]+\\)\\.\\([0-9]+\\)\\'" v)
+      (list (string-to-number (match-string 1 v))
+            (string-to-number (match-string 2 v))
+            (string-to-number (match-string 3 v))
+            pre))))
+
+(defun zig-analyzer-compare-versions (a b)
+  "Compare the versions A and B as SemVer does.
+Return a negative number when A is older than B, 0 when they are equal, a
+positive number when A is newer, and nil when either is not a version.  A
+version with a pre-release (0.2.0-rc.1, 0.2.0-dev) is older than its
+release."
+  (let ((va (zig-analyzer--parse-version a))
+        (vb (zig-analyzer--parse-version b)))
+    (when (and va vb)
+      (or (cl-loop for x in va
+                   for y in vb
+                   repeat 3
+                   unless (= x y) return (if (< x y) -1 1))
+          (let ((pa (nth 3 va))
+                (pb (nth 3 vb)))
+            (cond
+             ((and (null pa) (null pb)) 0)
+             ((null pa) 1)
+             ((null pb) -1)
+             (t
+              (catch 'order
+                (while (or pa pb)
+                  (let ((x (pop pa))
+                        (y (pop pb)))
+                    (cond
+                     ((null x) (throw 'order -1))
+                     ((null y) (throw 'order 1)))
+                    (let ((xn (string-match-p "\\`[0-9]+\\'" x))
+                          (yn (string-match-p "\\`[0-9]+\\'" y)))
+                      (cond
+                       ((and xn yn)
+                        (let ((x (string-to-number x)) (y (string-to-number y)))
+                          (unless (= x y) (throw 'order (if (< x y) -1 1)))))
+                       ((or xn yn) (throw 'order (if xn -1 1)))
+                       ((not (equal x y)) (throw 'order (if (string< x y) -1 1)))))))
+                0))))))))
+
+(defun zig-analyzer--parse-metadata (body)
+  "Return the latest stable tag in the metadata BODY, or nil."
+  (let ((data (ignore-errors
+                (let ((json-object-type 'plist)
+                      (json-array-type 'list))
+                  (json-read-from-string body)))))
+    (when (and (listp data)
+               (eql (plist-get data :schema) 1)
+               (stringp (plist-get data :latest))
+               (string-match-p "\\`v[0-9]+\\.[0-9]+\\.[0-9]+[0-9A-Za-z.-]*\\'"
+                               (plist-get data :latest)))
+      (plist-get data :latest))))
+
+(defun zig-analyzer--fetch (url callback)
+  "Fetch URL with curl in the background and call CALLBACK with the body.
+CALLBACK gets nil when the download fails."
+  (let ((buffer (generate-new-buffer " *zig-analyzer update*"))
+        (errors (generate-new-buffer " *zig-analyzer update errors*")))
+    (condition-case nil
+        (make-process
+         :name "zig-analyzer-update"
+         :buffer buffer
+         :stderr errors
+         :noquery t
+         :connection-type 'pipe
+         :coding 'utf-8
+         :command (list "curl" "--silent" "--show-error" "--fail" "--location"
+                        "--max-time" "5" url)
+         :sentinel
+         (lambda (process _event)
+           (unless (process-live-p process)
+             (let ((body (and (eq (process-status process) 'exit)
+                              (zerop (process-exit-status process))
+                              (with-current-buffer buffer (buffer-string)))))
+               (kill-buffer buffer)
+               (when (buffer-live-p errors)
+                 (kill-buffer errors))
+               (funcall callback body)))))
+      (error
+       (kill-buffer buffer)
+       (kill-buffer errors)
+       (funcall callback nil)))))
+
+(defun zig-analyzer--server-version (server)
+  "Return the version SERVER reports in its initialize result, or nil."
+  (let ((version (plist-get (eglot--server-info server) :version)))
+    (and (zig-analyzer--nonempty-p version) version)))
+
+(defun zig-analyzer--installed-version ()
+  "Return the tag of the installed release, or nil."
+  (when-let* ((release (cdr (zig-analyzer-installed))))
+    ;; <tag>-<arch>-<os>-<optimize>: the tag can contain hyphens.
+    (when (string-match "\\`zig-analyzer-\\(v[0-9]+\\.[0-9]+\\.[0-9]+[0-9A-Za-z.-]*\\)-[[:alnum:]_]+-[[:alnum:]_]+-[[:alnum:]_]+\\'"
+                        release)
+      (match-string 1 release))))
+
+(cl-defun zig-analyzer--check-updates (&key force version url server notify
+                                            notify-no-version callback)
+  "Check the release metadata for a newer release.
+FORCE checks even when `zig-analyzer-check-updates' is nil and reports a
+tag that was reported before.  The running version is VERSION, else the
+version of SERVER, else that of the installed release.  URL replaces
+`zig-analyzer-update-url'.  NOTIFY replaces `message' for the report.
+NOTIFY-NO-VERSION reports a missing version.  CALLBACK gets the tag, the
+running version, and the outcome: `newer', `up-to-date', `no-data',
+`invalid', `no-version', `disabled', `checking', or `reported'."
+  (let ((done (lambda (tag current status)
+                (when callback (funcall callback tag current status))))
+        (report (or notify (lambda (text) (message "zig-analyzer: %s" text)))))
+    (cond
+     ((and (not force) (not zig-analyzer-check-updates))
+      (funcall done nil nil 'disabled))
+     (zig-analyzer--update-checking
+      (funcall done nil nil 'checking))
+     (t
+      (let ((current (or version
+                         (if server
+                             (zig-analyzer--server-version server)
+                           (zig-analyzer--installed-version)))))
+        (if (not current)
+            (progn
+              (when notify-no-version
+                (funcall report (if server
+                                    "the running server reports no version"
+                                  "no running server or installed release to check")))
+              (funcall done nil nil 'no-version))
+          (setq zig-analyzer--update-checking t)
+          (zig-analyzer--fetch
+           (or url zig-analyzer-update-url)
+           (lambda (body)
+             (setq zig-analyzer--update-checking nil)
+             (let* ((tag (and body (zig-analyzer--parse-metadata body)))
+                    (order (and tag (zig-analyzer-compare-versions tag current))))
+               (cond
+                ((not body) (funcall done nil current 'no-data))
+                ((not tag) (funcall done nil current 'invalid))
+                ((or (not order) (<= order 0)) (funcall done tag current 'up-to-date))
+                ((and (not force) (member tag zig-analyzer--update-prompted))
+                 (funcall done tag current 'reported))
+                (t
+                 (push tag zig-analyzer--update-prompted)
+                 (funcall report
+                          (format "%s is available (running %s); update it with M-x zig-analyzer-install-server"
+                                  tag current))
+                 (funcall done tag current 'newer))))))))))))
+
+(defun zig-analyzer--schedule-update-check (server)
+  "Check for updates a few seconds after the first zig-analyzer SERVER connects.
+For `eglot-connect-hook'; other servers are ignored."
+  (when (and (not zig-analyzer--update-scheduled)
+             (equal (plist-get (eglot--server-info server) :name) "zig-analyzer"))
+    (setq zig-analyzer--update-scheduled t)
+    (run-with-timer 5 nil
+                    (lambda ()
+                      (when (jsonrpc-running-p server)
+                        (zig-analyzer--check-updates :server server))))))
+
+;;;###autoload
+(defun zig-analyzer-check-for-updates ()
+  "Check now whether a newer zig-analyzer release exists.
+The version is that of the server of the current buffer, else that of the
+installed release.  Unlike the automatic check, report a newer release even
+when it was reported before, and report when the server is up to date."
+  (interactive)
+  (zig-analyzer--check-updates
+   :force t
+   :server (ignore-errors (eglot-current-server))
+   :notify-no-version t
+   :callback (lambda (tag _current status)
+               (pcase status
+                 ('up-to-date (message "zig-analyzer: %s is the latest release" tag))
+                 ('no-data (message "zig-analyzer: cannot read the release metadata"))
+                 ('invalid (message "zig-analyzer: the release metadata is not valid"))
+                 ('checking (message "zig-analyzer: an update check is already running"))))))
 
 ;;;###autoload
 (defun zig-analyzer-reload-workspace ()
