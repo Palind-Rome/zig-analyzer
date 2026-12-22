@@ -15,6 +15,9 @@ let g:zig_analyzer_cmd = [empty($ZIG_ANALYZER) ? 'zig-analyzer' : $ZIG_ANALYZER]
 let g:zig_analyzer_check_updates = 0
 let g:zig_analyzer_settings = {'inlay_hints': {'exclude_single_argument': v:false}}
 
+if s:client ==# 'vimlsp'
+  let g:lsp_semantic_enabled = 1
+endif
 runtime! plugin/*.vim
 if s:client ==# 'yegappan'
   call LspOptionsSet({'autoComplete': v:false, 'showInlayHints': v:false})
@@ -161,6 +164,26 @@ call s:check(stridx(s:hint_text, 's:') >= 0, 'parameter hint enabled by the sett
 
 let s:tokens = s:request('textDocument/semanticTokens/full', {'textDocument': s:doc})
 call s:check(type(s:tokens) == v:t_dict && len(s:tokens.data) > 0 && len(s:tokens.data) % 5 == 0, 'semantic tokens')
+
+" The highlight groups of the text properties at `needle` (+ `delta`) in src/main.zig
+function! s:prop_groups(needle, delta) abort
+  let l:p = s:pos('src/main.zig', a:needle, a:delta)
+  let l:col = l:p.character + 1
+  let l:props = filter(prop_list(l:p.line + 1, {'bufnr': s:main}), {_, pr -> pr.col <= l:col && l:col < pr.col + pr.length})
+  return map(l:props, {_, pr -> get(prop_type_get(pr.type), 'highlight', '')})
+endfunction
+" vim-lsp highlights the escape sequence and the placeholder of the format string with the groups
+" of their modifiers, which the plugin links, also after a colorscheme
+if s:client ==# 'vimlsp'
+  call s:check(s:wait('index(s:prop_groups(''{}\n"'', 2), "LspSemanticEscapeString") >= 0', 10000),
+        \ 'escape sequence highlighted as LspSemanticEscapeString')
+  call s:check(index(s:prop_groups('{}\n"', 0), 'LspSemanticPlaceholderString') >= 0,
+        \ 'placeholder highlighted as LspSemanticPlaceholderString')
+endif
+colorscheme default
+call s:check(get(hlget('LspSemanticEscapeString')[0], 'linksto', '') ==# 'SpecialChar'
+      \ && get(hlget('LspSemanticPlaceholderString')[0], 'linksto', '') ==# 'SpecialChar',
+      \ 'modifier highlight links after a colorscheme')
 
 call s:open('src/shapes.zig')
 let s:symbols = s:request('textDocument/documentSymbol', {'textDocument': {'uri': s:uri('src/shapes.zig')}})
