@@ -65,10 +65,19 @@ completion_markdown: bool = true,
 /// The client accepts `zig-analyzer/healthChanged` notifications
 /// (`experimental["zig-analyzer/healthChanged"]` is true)
 health_changed: bool = false,
+/// The client runs `zig-analyzer.run` / `zig-analyzer.debug` with a runnable as the argument
+/// (listed in `experimental.commands.commands`): the server offers run and debug code lenses
+run_command: bool = false,
+debug_command: bool = false,
 
 pub fn read(caps: *ClientCaps, client: types.ClientCapabilities) void {
     if (client.experimental) |experimental| if (experimental == .object) {
         if (experimental.object.get("zig-analyzer/healthChanged")) |v| caps.health_changed = v == .bool and v.bool;
+        if (experimental.object.get("commands")) |c| if (c == .object) if (c.object.get("commands")) |list| if (list == .array) for (list.array.items) |name| {
+            if (name != .string) continue;
+            if (std.mem.eql(u8, name.string, "zig-analyzer.run")) caps.run_command = true;
+            if (std.mem.eql(u8, name.string, "zig-analyzer.debug")) caps.debug_command = true;
+        };
     };
     if (client.workspace) |ws| {
         caps.pull_config = ws.configuration orelse false;

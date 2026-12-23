@@ -84,6 +84,7 @@ const requests = struct {
     const navigation = @import("handlers/navigation.zig");
     const references = @import("handlers/references.zig");
     const rename = @import("handlers/rename.zig");
+    const runnables = @import("handlers/runnables.zig");
     const semantic_tokens = @import("handlers/semantic_tokens.zig");
 };
 
@@ -251,6 +252,8 @@ inlay_refresh: Refresh = .{ .id = "zig-analyzer/inlayHintRefresh", .method = "wo
 next_apply_edit: std.atomic.Value(u64) = .init(0),
 /// `workspace/semanticTokens/refresh`
 semantic_refresh: Refresh = .{ .id = "zig-analyzer/semanticTokensRefresh", .method = "workspace/semanticTokens/refresh" },
+/// `workspace/codeLens/refresh`
+code_lens_refresh: Refresh = .{ .id = "zig-analyzer/codeLensRefresh", .method = "workspace/codeLens/refresh" },
 semantic_cache: SemanticCache = .{},
 /// Serializes semantic token responses with the refresh request caused by a later edit: a
 /// response computed from the pre-edit text holds it from before its read transaction ends until
@@ -725,6 +728,8 @@ fn processMessage(server: *Server, arena: *std.heap.ArenaAllocator, body: []cons
                     if (server.semantic_refresh.finished(server.io)) server.requestSemanticRefresh();
                 } else if (std.mem.eql(u8, s, server.inlay_refresh.id)) {
                     if (server.inlay_refresh.finished(server.io)) server.requestInlayRefresh();
+                } else if (std.mem.eql(u8, s, server.code_lens_refresh.id)) {
+                    if (server.code_lens_refresh.finished(server.io)) server.requestCodeLensRefresh();
                 } else if (resp.failed and (std.mem.eql(u8, s, register_id) or std.mem.startsWith(u8, s, watch.Watcher.registration_prefix))) {
                     file_changes.watchRegistrationFailed(server);
                 },
@@ -801,6 +806,7 @@ const request_handlers = .{
     .{ "zig-analyzer/packages", Mode.read, requests.inspection.packagesRequest },
     .{ "zig-analyzer/syntaxTree", Mode.syntax, requests.inspection.syntaxTree },
     .{ "zig-analyzer/moduleGraph", Mode.read, requests.inspection.moduleGraph },
+    .{ "zig-analyzer/runnables", Mode.read, requests.runnables.runnablesRequest },
     .{ "zig-analyzer/reloadWorkspace", Mode.sync, reloadWorkspace },
     .{ "workspace/executeCommand", Mode.background, requests.code_actions.executeCommand },
     .{ "textDocument/formatting", Mode.formatting, requests.document.formatting },
@@ -826,6 +832,7 @@ const request_handlers = .{
     .{ "workspace/symbol", Mode.semantic, requests.references.workspaceSymbol },
     .{ "textDocument/codeAction", Mode.semantic, requests.code_actions.codeAction },
     .{ "codeAction/resolve", Mode.semantic, requests.code_actions.codeActionResolve },
+    .{ "textDocument/codeLens", Mode.read, requests.runnables.codeLens },
 };
 
 /// Maximum nesting depth of request params (see `processRequest`)
@@ -1356,11 +1363,12 @@ const Refresh = struct {
 };
 
 /// Results of other documents may have changed in ways the client cannot see (another document
-/// edited, files changed on disk, the module graph loaded): semantic tokens and inlay hints are
-/// pulled by the client, which is asked to pull both again
+/// edited, files changed on disk, the module graph loaded): semantic tokens, inlay hints, and code
+/// lenses are pulled by the client, which is asked to pull them again
 pub fn requestRefresh(server: *Server) void {
     server.requestSemanticRefresh();
     server.requestInlayRefresh();
+    server.requestCodeLensRefresh();
 }
 
 pub fn openDocumentCount(server: *Server) usize {
@@ -1413,6 +1421,11 @@ pub fn requestInlayRefresh(server: *Server) void {
     _ = server.sendRefresh(&server.inlay_refresh);
 }
 
+pub fn requestCodeLensRefresh(server: *Server) void {
+    if (!server.caps.run_command and !server.caps.debug_command) return;
+    _ = server.sendRefresh(&server.code_lens_refresh);
+}
+
 // ── Lifecycle requests ───────────────────────────────────────────────
 
 fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams) HandlerError!types.InitializeResult {
@@ -1430,6 +1443,7 @@ fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams)
     if (params.capabilities.workspace) |ws| {
         if (ws.inlayHint) |ih| server.inlay_refresh.supported = ih.refreshSupport orelse false;
         if (ws.semanticTokens) |st| server.semantic_refresh.supported = st.refreshSupport orelse false;
+        if (ws.codeLens) |cl| server.code_lens_refresh.supported = cl.refreshSupport orelse false;
     }
     server.caps.read(params.capabilities);
     if (params.initializationOptions) |options| if (options != .null) {
@@ -1486,6 +1500,8 @@ fn initialize(server: *Server, arena: Allocator, params: types.InitializeParams)
             .hoverProvider = .{ .boolean = true },
             .signatureHelpProvider = .{ .triggerCharacters = &.{ "(", "," } },
             .inlayHintProvider = .{ .boolean = true },
+            // Run and debug lenses only: offered when the client runs their commands
+            .codeLensProvider = if (server.caps.run_command or server.caps.debug_command) .{} else null,
             .referencesProvider = .{ .boolean = true },
             .documentHighlightProvider = .{ .boolean = true },
             .renameProvider = if (server.caps.prepare_rename) .{ .RenameOptions = .{ .prepareProvider = true } } else .{ .boolean = true },
@@ -2180,6 +2196,7 @@ test {
     _ = requests.navigation;
     _ = requests.references;
     _ = requests.rename;
+    _ = requests.runnables;
     _ = requests.semantic_tokens;
     _ = @import("Server_test.zig");
     _ = @import("semantic_tokens_test.zig");
@@ -2196,5 +2213,6 @@ test {
     _ = @import("workspace_e2e_test.zig");
     _ = @import("health_e2e_test.zig");
     _ = @import("maker_e2e_test.zig");
+    _ = @import("runnables_e2e_test.zig");
     _ = @import("auto_import_test.zig");
 }

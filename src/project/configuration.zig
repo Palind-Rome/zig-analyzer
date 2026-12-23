@@ -92,18 +92,29 @@ fn validate(arena: Allocator, c: *const Configuration) (InvalidError || Allocato
             .top_level => |t| try k.string(t.description),
             .compile => |comp| {
                 try modules.put(arena, @backingInt(comp.root_module), {});
+                try k.string(comp.root_name);
                 if (comp.zig_lib_dir.value) |lp| try k.lazyPath(lp);
                 switch (comp.test_runner.u) {
                     .default => {},
                     .simple, .server => |lp| try k.lazyPath(lp),
                 }
             },
-            .run => |run| for (run.args.slice) |arg| {
-                _ = try k.data(@backingInt(arg), Configuration.Step.Run.Arg);
+            .run => |run| {
+                for (run.args.slice) |arg| _ = try k.data(@backingInt(arg), Configuration.Step.Run.Arg);
+                if (run.producer.value) |producer| try k.compileStep(producer);
+            },
+            .install_artifact => |ia| {
+                // The first dependency is the compile step whose artifact is installed
+                const deps = (try k.data(@backingInt(s.deps), Configuration.Deps)).steps.slice;
+                if (deps.len == 0) return error.InvalidBuildGraph;
+                try k.compileStep(deps[0]);
+                if (ia.bin_sub_path.value) |sub| try k.string(sub);
+                if (ia.bin_dir.value) |dir| try k.installDir(dir);
             },
             else => {},
         }
     }
+    for (c.available_options) |*o| try k.string(o.name);
     // `modules` grows while it is walked: the modules each import table refers to
     var mi: usize = 0;
     while (mi < modules.count()) : (mi += 1) {
@@ -146,6 +157,21 @@ const Checker = struct {
 
     fn word(k: Checker, i: usize) InvalidError!u32 {
         return (try k.words(i, 1))[0];
+    }
+
+    /// A step index that refers to a compile step
+    fn compileStep(k: Checker, step: Configuration.Step.Index) InvalidError!void {
+        if (@backingInt(step) >= k.c.steps.len) return error.InvalidBuildGraph;
+        var i: usize = @backingInt(k.c.steps[@backingInt(step)].extended);
+        if (try k.unionAt(&i, StepUnion, Configuration.Step.Flags) != .compile) return error.InvalidBuildGraph;
+    }
+
+    /// An install directory: a named one, or a string relative to the prefix
+    fn installDir(k: Checker, dir: Configuration.InstallDestDir) InvalidError!void {
+        switch (dir) {
+            .none, .prefix, .lib, .bin, .header => {},
+            _ => try k.string(@fromBackingInt(@backingInt(dir))),
+        }
     }
 
     fn string(k: Checker, s: Configuration.String) InvalidError!void {
@@ -426,7 +452,15 @@ pub fn convert(gpa: Allocator, c: *const Configuration, build_root: []const u8, 
             .deps = dep_ids,
             .kind = switch (ext) {
                 .top_level => |t| .{ .top_level = .{ .description = try a.dupe(u8, t.description.slice(c)) } },
-                .compile => |comp| .{ .compile = .{ .root_module = try internModule(gpa, &module_ids, comp.root_module) } },
+                .compile => |comp| .{ .compile = .{
+                    .root_module = try internModule(gpa, &module_ids, comp.root_module),
+                    .kind = switch (comp.flags3.kind) {
+                        inline else => |kind| @field(ProjectModel.Compile.Kind, @tagName(kind)),
+                    },
+                    .name = try a.dupe(u8, comp.root_name.slice(c)),
+                } },
+                .run => |run| .{ .run = .{ .producer = if (run.producer.value) |p| @backingInt(p) else null } },
+                .install_artifact => |ia| .{ .install_artifact = .{ .artifact = dep_ids[0], .bin = try installedBin(a, c, deps[0], ia) } },
                 else => .other,
             },
         };
@@ -495,6 +529,8 @@ pub fn convert(gpa: Allocator, c: *const Configuration, build_root: []const u8, 
     } else @backingInt(c.default_step);
     const diagnostics_steps = try a.dupe(u32, &.{default_diag});
     const roots = try a.dupe([]const u8, package_roots.keys());
+    const options = try a.alloc([]const u8, c.available_options.len);
+    for (c.available_options, options) |o, *out| out.* = try a.dupe(u8, o.name.slice(c));
     var inputs: std.ArrayList(ProjectModel.ConfigureInput) = .empty;
     for (c.path_deps) |dep| {
         const path = try ctx.configureInput(dep) orelse continue;
@@ -515,7 +551,41 @@ pub fn convert(gpa: Allocator, c: *const Configuration, build_root: []const u8, 
         .producers = producers,
         .diagnostics_steps = diagnostics_steps,
         .configure_inputs = inputs.items,
+        .options = options,
     };
+}
+
+/// Where an install step puts the binary of its compile step, relative to the install prefix, as
+/// the maker computes it (`Maker/Step/InstallArtifact.zig`); null when the binary is not installed
+/// or the target is not resolved
+fn installedBin(a: Allocator, c: *const Configuration, compile_step: Configuration.Step.Index, ia: Configuration.Step.InstallArtifact) Allocator.Error!?[]const u8 {
+    const dir = ia.bin_dir.value orelse return null;
+    const comp = compile_step.ptr(c).extended.get(c.extra).compile;
+    if (comp.generated_bin.value == null) return null;
+    const file = if (ia.bin_sub_path.value) |sub| sub.slice(c) else blk: {
+        const resolved = comp.root_module.get(c).resolved_target.get(c) orelse return null;
+        const target = resolved.result.get(c);
+        break :blk std.zig.binNameAlloc(a, .{
+            .root_name = comp.root_name.slice(c),
+            .cpu_arch = target.flags.cpu_arch.unwrap() orelse return null,
+            .os_tag = target.flags.os_tag.unwrap() orelse return null,
+            .ofmt = target.flags.object_format.unwrap() orelse return null,
+            .abi = target.flags.abi.unwrap() orelse return null,
+            .output_mode = comp.flags3.kind.toOutputMode(),
+            .link_mode = comp.flags2.linkage.unwrap(),
+            .version = if (comp.version.value) |v| std.SemanticVersion.parse(v.slice(c)) catch null else null,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    };
+    const sub_dir: []const u8 = switch (dir.unpack() orelse return null) {
+        .prefix => "",
+        .lib => "lib",
+        .bin => "bin",
+        .header => "include",
+        .sub_path => |sub| sub.slice(c),
+    };
+    return try std.fs.path.join(a, &.{ sub_dir, file });
 }
 
 const ProducerVisitor = struct {

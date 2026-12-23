@@ -11,6 +11,7 @@ zig-analyzer is a language server (LSP) for Zig 0.17. Current stage: feature-com
 - `docs/features/references-rename.md`: find references, rename (also of files), document highlight, and workspace symbol.
 - `docs/features/code-actions.md`: code actions, organize imports, removing unused parameters, unused captures, and naming checks.
 - `docs/features/inlay-hints.md`, `docs/features/semantic-tokens.md`, `docs/features/document-structure.md` (folding, selection ranges, document symbols), and `docs/features/formatting.md`.
+- `docs/features/runnables.md`: run, debug, and test commands from the build graph, and their code lenses.
 
 ---
 

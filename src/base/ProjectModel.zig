@@ -35,6 +35,8 @@ producers: []const ?u32 = &.{},
 /// the project defines it, otherwise the default step), and replaced by `setDiagnosticsSteps`
 /// when the user configures `diagnostics.steps`
 diagnostics_steps: []const u32 = &.{},
+/// Names of the options build.zig declares (`b.option`), given as `-D<name>=<value>`
+options: []const []const u8 = &.{},
 /// Inputs of the configure phase that build.zig declares (`b.dependOnFileContents`,
 /// `dependOnFileMetadata`, `dependOnDirectoryContents`, ...): `zig build` runs build.zig again when
 /// such a file is created, deleted or changed, or when such a directory gains, loses or renames
@@ -50,6 +52,12 @@ pub const Step = struct {
     pub const Kind = union(enum) {
         top_level: struct { description: []const u8 },
         compile: Compile,
+        /// Runs a program; `producer` is the compile step whose artifact it runs
+        /// (`b.addRunArtifact`), null for a system command
+        run: struct { producer: ?u32 },
+        /// Installs the artifact of the compile step `artifact`; `bin` is where its binary goes,
+        /// relative to the install prefix (null when the binary is not installed)
+        install_artifact: struct { artifact: u32, bin: ?[]const u8 },
         other,
     };
 };
@@ -59,6 +67,10 @@ pub const Step = struct {
 pub const Compile = struct {
     /// Root module (index into `modules`)
     root_module: u32,
+    /// What the compilation produces
+    kind: Kind = .exe,
+    /// Name of the artifact (`.name` of `b.addExecutable` and the like)
+    name: []const u8 = "",
     /// Absolute path of the standard library root file of this compilation
     /// (`<zig_lib_dir>/std/std.zig`); null when it is the project's `std_root`
     std_root: ?[]const u8 = null,
@@ -70,6 +82,8 @@ pub const Compile = struct {
     modules: []const CompileModule = &.{},
     /// The compile step's `error_limit` (`--error-limit`); null for the compiler's default
     error_limit: ?u32 = null,
+
+    pub const Kind = enum { exe, lib, obj, @"test", test_obj };
 
     pub const Root = union(enum) {
         module,
@@ -300,6 +314,8 @@ pub fn appendExports(m: *ProjectModel, gpa: Allocator, exports: *const ProjectMo
                 .name = try a.dupe(u8, s.name),
                 .kind = .{ .compile = .{
                     .root_module = base + c.root_module,
+                    .kind = c.kind,
+                    .name = try a.dupe(u8, c.name),
                     .std_root = if (c.std_root) |p| try a.dupe(u8, p) else null,
                     .root = switch (c.root) {
                         .module => .module,
