@@ -104,7 +104,7 @@ the user and revise it until approved.
 
 The changelog section ends with a `### Performance compared with vA.B.C` subsection, where `vA.B.C`
 is the release the section counts from (for a candidate, the last final release). Measure on this
-machine with the current benchmark client against both servers; it takes about 10 minutes. Measure
+machine with the current benchmark client against both servers; it takes about 15 minutes. Measure
 `main` as it will be tagged, after step 3.
 
 Build both servers and the benchmark client in a temporary directory outside the repository:
@@ -128,27 +128,59 @@ v=$(zig version)
 P=$B/src/zig-$v
 export BENCH_CONFIG='{"completion":{"snippets":false},"build":{"args":["-Dversion-string='"$v"'"]}}'
 run() { "$B/lsp-bench" "$B/$1/zig-out/bin/zig-analyzer" "$P" "$3" > "$B/$2-$1.txt" 2>&1; echo "exit $?" >> "$B/$2-$1.txt"; }
-run old warm src/Sema.zig; run new warm src/Sema.zig   # warms the zig build cache; discarded
-for r in 1 2 3; do run old full$r src/Sema.zig; run new full$r src/Sema.zig; done
+run old warm-old src/Sema.zig; run new warm-new src/Sema.zig   # warms the zig build cache and each binary; discarded
+for r in 1 2 3 4 5 6; do
+  if [ $((r % 2)) -eq 1 ]; then
+    run old full$r src/Sema.zig; run new full$r src/Sema.zig
+  else
+    run new full$r src/Sema.zig; run old full$r src/Sema.zig
+  fi
+done
 export BENCH_QUICK=1 BENCH_REFS=40
-for r in 1 2; do for f in Sema Zcu; do run old refs-$f$r src/$f.zig; run new refs-$f$r src/$f.zig; done; done
+for r in 1 2 3 4 5 6; do
+  for f in Sema Zcu; do
+    if [ $((r % 2)) -eq 1 ]; then
+      run old refs-$f$r src/$f.zig; run new refs-$f$r src/$f.zig
+    else
+      run new refs-$f$r src/$f.zig; run old refs-$f$r src/$f.zig
+    fi
+  done
+done
+unset BENCH_QUICK BENCH_REFS
 ```
 
 Every output must end with `checks failed: 0` and `exit 0`, and none may contain `failed to
 configure`; otherwise fix the setup and measure again. When the release's Performance lines claim
 a gain these runs do not exercise, add the matching runs from the header of `tools/lsp_bench.zig`
 (`BENCH_SAVE=1` for compiler diagnostics, `BENCH_TYPE_WORDS` for typing, `BENCH_CONCURRENT`,
-`BENCH_INSTANCE_HOVER`, ...) with two rounds per version, alternating as above.
+`BENCH_INSTANCE_HOVER`, ...) with six rounds per version, alternating which version runs first as
+above. Start each extra scenario from the clean environment left by the `unset` above, set only
+the variables that scenario needs, and unset them before the next scenario; in particular,
+`BENCH_SAVE` must not be combined with `BENCH_QUICK`, which skips the save phase.
+
+Startup and opening phases have large run-to-run jitter, so compare paired rounds instead of
+reporting whether the raw ranges overlap:
+
+- For each metric, take the median of its six values per version for the table. For the comparison,
+  compute the paired ratio `new / old` and the paired absolute difference `|new - old|` within each
+  round (`full1-old` with `full1-new`, and similarly for each reference file and extra scenario).
+  The median paired ratio and the median paired absolute difference are the effect size; a single
+  noisy round must not decide the result.
+- Report a metric in the table only when its median paired ratio is at most 0.95 or at least 1.05,
+  its median paired absolute difference is at least 0.5 ms (0.05 ms when the older median is below
+  1 ms), and at least 5 of the 6 paired rounds change in the same direction; `max` needs all 6
+  pairs. Otherwise call it unchanged within noise.
+- No metric outside those conditions may appear as a win or a regression.
 
 Write the subsection from the results:
 
 - One line with the setup: OS and architecture, CPU count, ReleaseSafe, the Zig version, the
   measured files, and the number of rounds.
-- A table `| Scenario | vA.B.C | vX.Y.Z | Change |` of the metrics whose ranges over the rounds do not
-  overlap between the versions, improvements and regressions alike, giving each version's range
-  (`7.1–10.0 ms`) and the change as a factor or percentage. Slowest requests (`max`) count only when
-  every round agrees.
-- Resident memory at the end of the full run, always.
+- A table `| Scenario | vA.B.C | vX.Y.Z | Change |` of the metrics meeting the conditions above,
+  improvements and regressions alike. Each version's cell gives the median and the range over the
+  six rounds, for example `7.1 ms (6.9–7.4 ms)`, and the change is computed from the median paired
+  ratio as a factor or percentage.
+- Resident memory at the end of the full run, always: the median and range for each version.
 - One line naming the metrics that are unchanged within noise.
 
 No rows of wins the runs did not show; the per-PR numbers stay in the Performance lines above it.
