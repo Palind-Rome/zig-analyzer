@@ -4935,8 +4935,12 @@ const Evaluator = struct {
             },
             .array_type, .vector_type, .tuple_type => {
                 if (try ev.typeElemCount(target)) |n| if (n != fields.len) return error.Abort;
+                const tuple_fields: ?[]const Field = if (ip.key(target) == .tuple_type) try ev.fieldsOf(target) orelse return error.Abort else null;
                 const elems = try ev.a.alloc(Val, fields.len);
-                for (fields, elems, 0..) |fl, *o, i| o.* = try ev.copy(try ev.eval(f, fl.value, ev.elemTypeOf(target, i)));
+                for (fields, elems, 0..) |fl, *o, i| {
+                    o.* = try ev.copy(try ev.eval(f, fl.value, ev.elemTypeOf(target, i)));
+                    if (tuple_fields) |tf| try ev.zonComptimeFieldMatches(target, i, tf[i], o.*);
+                }
                 return ev.makeAgg(target, elems);
             },
             .container_type, .reified_type, .anon_struct_type => {
@@ -4948,10 +4952,18 @@ const Evaluator = struct {
                 }
                 const decl = try ev.fieldsOf(target) orelse return error.Abort;
                 const elems = try ev.a.alloc(Val, decl.len);
-                for (decl, elems) |d, *o| {
-                    o.* = for (fields) |fl| {
-                        if (fl.name != null and std.mem.eql(u8, fl.name.?, d.name)) break try ev.copy(try ev.eval(f, fl.value, d.ty));
-                    } else try ev.fieldDefault(target, d);
+                for (decl, elems, 0..) |d, *o, i| {
+                    var supplied: ?Val = null;
+                    for (fields) |fl| {
+                        if (fl.name != null and std.mem.eql(u8, fl.name.?, d.name)) {
+                            supplied = try ev.copy(try ev.eval(f, fl.value, d.ty));
+                            break;
+                        }
+                    }
+                    if (supplied) |v| {
+                        try ev.zonComptimeFieldMatches(target, i, d, v);
+                        o.* = v;
+                    } else o.* = try ev.fieldDefault(target, d);
                 }
                 // Fields that do not exist
                 for (fields) |fl| if ((fl.name == null and ip.key(target) != .tuple_type) or (fl.name != null and try ev.fieldIndex(target, fl.name.?) == null)) return error.Abort;
@@ -4959,6 +4971,64 @@ const Evaluator = struct {
             },
             else => return error.Abort,
         }
+    }
+
+    /// Checks the value supplied for a comptime field in typed ZON against the field's default.
+    /// The compiler rejects a different value; aborting keeps the import type-only instead of
+    /// letting the mismatched value choose inference results.
+    fn zonComptimeFieldMatches(ev: *Evaluator, t: Index, i: usize, fl: Field, supplied: Val) EvalError!void {
+        if (!ev.zon) return;
+        const attrs = try ev.fieldAttrs(t, i, fl);
+        if (!attrs.is_comptime) return;
+        const default = switch (ev.ip.key(t)) {
+            .tuple_type => |tt| blk: {
+                const x = InternPool.fieldValue(tt.values, i);
+                if (x == .runtime or x == .unknown) return error.Abort;
+                break :blk Val.of(fl.ty, x);
+            },
+            .anon_struct_type => |a| blk: {
+                const x = InternPool.fieldValue(a.values, i);
+                if (x == .runtime or x == .unknown) return error.Abort;
+                break :blk Val.of(fl.ty, x);
+            },
+            else => try ev.fieldDefault(t, fl),
+        };
+        if (!try ev.zonValuesEqual(fl.ty, supplied, default)) return error.Abort;
+    }
+
+    /// Equality of two values of a comptime field. A non-null optional is represented by its
+    /// payload, so its payload is compared in the payload type; this keeps slice contents and
+    /// anonymous constants on the pointer equality rules.
+    fn zonValuesEqual(ev: *Evaluator, ty: Index, a: Val, b: Val) EvalError!bool {
+        switch (ev.ip.key(ty)) {
+            .optional_type => |child| {
+                const pa = try ev.unwrapOptional(a, child);
+                const pb = try ev.unwrapOptional(b, child);
+                if (pa == null or pb == null) return pa == null and pb == null;
+                return ev.zonValuesEqual(child, pa.?, pb.?);
+            },
+            else => {},
+        }
+        const xa = try ev.freezeZonField(a, ty);
+        const xb = try ev.freezeZonField(b, ty);
+        if (xa == xb) return true;
+        const same = try ev.compare(.equal_equal, Val.of(ty, xa), Val.of(ty, xb));
+        return (try ev.condition(same)).yes;
+    }
+
+    /// Freezes a field value in the type the field has: coercion of a string literal to a slice
+    /// retags the value without interning it again, while equality of comptime fields compares
+    /// values of the field type.
+    fn freezeZonField(ev: *Evaluator, v: Val, ty: Index) EvalError!Index {
+        const x = try ev.freeze(v) orelse return error.Abort;
+        // A non-null optional is represented by its payload.
+        const value_ty = switch (ev.ip.key(ty)) {
+            .optional_type => |child| child,
+            else => ty,
+        };
+        const actual = value.typeOfValue(ev.ip, x);
+        if (actual == value_ty) return x;
+        return (try value.arrayPtrAsSlice(ev.ip, .{ .ty = actual, .val = x }, value_ty)) orelse x;
     }
 
     /// `.{ ... }` without a result type: a tuple or an anonymous struct

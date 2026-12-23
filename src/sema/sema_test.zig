@@ -14342,7 +14342,7 @@ test "@import of a typed zon file evaluates slice and pointer fields" {
     var w: World = undefined;
     try w.init();
     defer w.deinit();
-    _ = try w.add("/p/cfg.zon", ".{ .slice = .{ 'h', 'i' }, .str = \"hi\", .zstr = \"hi\", .arr_slice = .{ .{ 1, 2 }, .{ 3, 4 } }, .ptr = 5, .ptr_ptr = 6, .opt_slice = .{ 'o', 'k' }, .opt_ptr = 7, .null_slice = null }");
+    _ = try w.add("/p/cfg.zon", ".{ .slice = .{ 'h', 'i' }, .str = \"hi\", .zstr = \"hi\", .arr_slice = .{ .{ 1, 2 }, .{ 3, 4 } }, .ptr = 5, .ptr_ptr = 6, .opt_slice = .{ 'o', 'k' }, .opt_str = \"ok\", .opt_ptr = 7, .null_slice = null }");
     const src =
         \\const Cfg = struct {
         \\    slice: []const u8,
@@ -14352,6 +14352,7 @@ test "@import of a typed zon file evaluates slice and pointer fields" {
         \\    ptr: *const u8,
         \\    ptr_ptr: *const *const u8,
         \\    opt_slice: ?[]const u8,
+        \\    opt_str: ?[]const u8,
         \\    opt_ptr: ?*const u8,
         \\    null_slice: ?[]const u8,
         \\};
@@ -14364,6 +14365,7 @@ test "@import of a typed zon file evaluates slice and pointer fields" {
         \\const pointed = cfg.ptr.*;
         \\const pointed_twice = cfg.ptr_ptr.*.*;
         \\const opt_len = cfg.opt_slice.?.len;
+        \\const opt_str_len = cfg.opt_str.?.len;
         \\const opt_pointed = cfg.opt_ptr.?.*;
         \\const null_is_null = cfg.null_slice == null;
     ;
@@ -14377,6 +14379,7 @@ test "@import of a typed zon file evaluates slice and pointer fields" {
         .{ "pointed", "u8 = 5" },
         .{ "pointed_twice", "u8 = 6" },
         .{ "opt_len", "usize = 2" },
+        .{ "opt_str_len", "usize = 2" },
         .{ "opt_pointed", "u8 = 7" },
         .{ "null_is_null", "bool = true" },
     };
@@ -14468,6 +14471,95 @@ test "@import of a typed zon file lowers scalar roots through result types" {
             return err;
         };
     }
+}
+
+test "@import of a typed zon file checks comptime field defaults" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try w.add("/p/valid.zon", ".{ .flag = true }");
+    _ = try w.add("/p/invalid.zon", ".{ .flag = false }");
+    _ = try w.add("/p/valid_tuple.zon", ".{ true, 2 }");
+    _ = try w.add("/p/invalid_tuple.zon", ".{ false, 2 }");
+    _ = try w.add("/p/valid_string.zon", ".{ .name = \"hi\" }");
+    _ = try w.add("/p/invalid_string.zon", ".{ .name = \"ho\" }");
+    _ = try w.add("/p/valid_ptr.zon", ".{ .x = 5 }");
+    _ = try w.add("/p/invalid_ptr.zon", ".{ .x = 6 }");
+    _ = try w.add("/p/valid_opt_string.zon", ".{ .name = \"hi\" }");
+    _ = try w.add("/p/invalid_opt_string.zon", ".{ .name = \"ho\" }");
+    _ = try w.add("/p/valid_nested.zon", ".{ .inner = .{ .count = 2, .flag = true } }");
+    _ = try w.add("/p/invalid_nested.zon", ".{ .inner = .{ .count = 3, .flag = true } }");
+    const src =
+        \\const Cfg = struct { comptime flag: bool = true };
+        \\const valid_cfg: Cfg = @import("valid.zon");
+        \\const invalid_cfg: Cfg = @import("invalid.zon");
+        \\const valid_tuple: struct { comptime bool = true, u8 } = @import("valid_tuple.zon");
+        \\const invalid_tuple: struct { comptime bool = true, u8 } = @import("invalid_tuple.zon");
+        \\const StringCfg = struct { comptime name: []const u8 = "hi" };
+        \\const valid_string_cfg: StringCfg = @import("valid_string.zon");
+        \\const invalid_string_cfg: StringCfg = @import("invalid_string.zon");
+        \\const PtrCfg = struct { comptime x: *const u8 = &@as(u8, 5) };
+        \\const valid_ptr_cfg: PtrCfg = @import("valid_ptr.zon");
+        \\const invalid_ptr_cfg: PtrCfg = @import("invalid_ptr.zon");
+        \\const OptStringCfg = struct { comptime name: ?[]const u8 = "hi" };
+        \\const valid_opt_string_cfg: OptStringCfg = @import("valid_opt_string.zon");
+        \\const invalid_opt_string_cfg: OptStringCfg = @import("invalid_opt_string.zon");
+        \\const Inner = struct { count: u8, flag: bool };
+        \\const NestedCfg = struct { comptime inner: Inner = .{ .count = 2, .flag = true } };
+        \\const valid_nested_cfg: NestedCfg = @import("valid_nested.zon");
+        \\const invalid_nested_cfg: NestedCfg = @import("invalid_nested.zon");
+        \\const valid_flag = valid_cfg.flag;
+        \\const invalid_flag = invalid_cfg.flag;
+        \\const valid_first = valid_tuple[0];
+        \\const invalid_first = invalid_tuple[0];
+        \\const valid_second = valid_tuple[1];
+        \\const invalid_second = invalid_tuple[1];
+        \\const valid_name_len = valid_string_cfg.name.len;
+        \\const invalid_name_len = invalid_string_cfg.name.len;
+        \\const valid_pointed = valid_ptr_cfg.x.*;
+        \\const invalid_pointed = invalid_ptr_cfg.x.*;
+        \\const valid_opt_name_len = valid_opt_string_cfg.name.?.len;
+        \\const invalid_opt_name_len = invalid_opt_string_cfg.name.?.len;
+        \\const valid_nested_count = valid_nested_cfg.inner.count;
+        \\const invalid_nested_count = invalid_nested_cfg.inner.count;
+    ;
+    const f = try w.add("/p/main.zig", src);
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "valid_flag", "bool = true" },
+        .{ "invalid_flag", "bool" },
+        .{ "valid_first", "bool = true" },
+        // A comptime tuple field reads its value from the type even when the import is invalid
+        .{ "invalid_first", "bool = true" },
+        .{ "valid_second", "u8 = 2" },
+        .{ "invalid_second", "u8" },
+        .{ "valid_name_len", "usize = 2" },
+        .{ "invalid_name_len", "usize" },
+        .{ "valid_pointed", "u8 = 5" },
+        .{ "invalid_pointed", "u8" },
+        .{ "valid_opt_name_len", "usize = 2" },
+        .{ "invalid_opt_name_len", "usize" },
+        .{ "valid_nested_count", "u8 = 2" },
+        .{ "invalid_nested_count", "u8" },
+    };
+    for (cases) |c| {
+        testing.expectEqualStrings(c[1], try typeAt(&w, f.file, src, c[0], 0)) catch |err| {
+            std.debug.print("type of `{s}`\n", .{c[0]});
+            return err;
+        };
+    }
+}
+
+test "tuple type identity includes comptime field defaults" {
+    try expectTypes(
+        \\const A = struct { comptime bool = true, u8 };
+        \\const B = struct { comptime bool = false, u8 };
+        \\const C = struct { comptime bool = true, u8 };
+        \\const differ = A == B;
+        \\const same = A == C;
+    , &.{
+        .{ "differ", "bool = false" },
+        .{ "same", "bool = true" },
+    });
 }
 
 test "@import of a typed zon file has no value for invalid initializers" {
