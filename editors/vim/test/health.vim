@@ -132,6 +132,23 @@ call s:check(s:out.text ==# '' && s:out.error.message =~# 'no health report.*Met
 let s:out = s:report({'zig-analyzer/health': [extend(copy(s:health), {'report': v:null}), {}]})
 call s:check(!empty(s:out.error), 'an answer without a report is an error')
 
+" The statistics go to the server the health was asked of, even when the current buffer (and with
+" it the server resolved for it) changed in between: the requester is bound once, up front
+let s:log = []
+function! s:bound(server) abort
+  let l:fn = {'server': a:server}
+  function! l:fn.call(method, params, Callback) dict abort
+    call add(s:log, self.server . ' ' . a:method)
+    call a:Callback(a:method ==# 'zig-analyzer/health' ? s:health : s:perf, {})
+  endfunction
+  return l:fn.call
+endfunction
+let s:current = 'A'
+let s:Bound = s:bound(s:current)
+let s:current = 'B'
+call zig_analyzer#health#status(s:Bound, {c, e -> 0})
+call s:check(s:log ==# ['A zig-analyzer/health', 'A zig-analyzer/status'], 'both status requests reach the server bound at the start')
+
 let s:set = zig_analyzer#health#copy("line one\nline two\n")
 call s:check(index(s:set, '"') >= 0 && getreg('"') ==# "line one\nline two\n", 'the report is copied to the unnamed register')
 

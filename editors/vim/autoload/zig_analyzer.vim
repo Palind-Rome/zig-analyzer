@@ -126,6 +126,15 @@ function! zig_analyzer#request(method, params, Callback) abort
   endif
 endfunction
 
+" Like `zig_analyzer#request`, bound to the server of the current buffer at this moment: for a
+" sequence of requests that must all reach the same server
+function! zig_analyzer#bound_request() abort
+  if s:backend ==# 'yegappan'
+    return zig_analyzer#yegappan#BoundRequest()
+  endif
+  return function('zig_analyzer#request')
+endfunction
+
 function! s:document() abort
   let l:uri = s:backend ==# 'yegappan' ? zig_analyzer#yegappan#Uri(bufnr('%')) : lsp#utils#get_buffer_uri(bufnr('%'))
   return {'textDocument': {'uri': l:uri}}
@@ -178,7 +187,7 @@ function! zig_analyzer#command(name, ...) abort
     return
   endif
   if a:name ==# 'status'
-    call zig_analyzer#health#status(function('zig_analyzer#request'), function('s:show_status'))
+    call zig_analyzer#health#status(zig_analyzer#bound_request(), function('s:show_status'))
     return
   endif
   if a:name ==# 'reloadWorkspace'

@@ -142,6 +142,21 @@ export def Request(method: string, params: any, Callback: func)
   })
 enddef
 
+# A request function bound to the server of the current buffer now, so that a later request of the
+# same sequence reaches the same server even when the current buffer has changed in between
+export def BoundRequest(): func
+  var server: dict<any> = lspbuf.CurbufGetServerByName(g:zig_analyzer#name)
+  return (method: string, params: any, Callback: func) => {
+    if server->empty() || !server.running
+      Callback(null, {message: 'zig-analyzer is not running for this buffer'})
+      return
+    endif
+    server.rpc_a(method, params, (_, result: any, error: dict<any>) => {
+      Callback(result, error)
+    })
+  }
+enddef
+
 export def Uri(bnr: number): string
   return lsputil.LspBufnrToUri(bnr)
 enddef
