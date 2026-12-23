@@ -34,7 +34,6 @@ const queries = @import("queries.zig");
 const infer = @import("infer.zig");
 const value = @import("value.zig");
 const bigint = @import("bigint.zig");
-const zon = @import("zon.zig");
 
 /// Default quota of backward branches (each loop iteration, each call), same as the compiler;
 /// raised by `@setEvalBranchQuota`. When the quota is exceeded the compiler reports an error;
@@ -5241,17 +5240,14 @@ const Evaluator = struct {
             const target = try ev.r.importTarget(f.file, f.body, args) orelse return error.Abort;
             const tv = try queries.importValue(ev.r, target);
             if (tv.ty == .unknown) return error.Abort;
-            // With a result type, the compiler parses ZON according to the result type. Values
-            // other than scalars are evaluated as the result type (see `zon.isScalar`); invalid
-            // typed values have no value.
+            // With a result type, the compiler parses ZON according to the result type: the root
+            // expression is evaluated with the result type. Invalid typed values have no value.
             if (ev.r.isZon(target)) if (want) |t| {
                 if (t != .unknown and t != tv.ty) {
                     if (!try zonValueHasType(ev.r, target, t)) return error.Abort;
-                    if (!zon.isScalar(tv.ty)) {
-                        const typed = try typedZonValue(ev.r, target, t, ev.quota);
-                        if (typed.val == null) return error.Abort;
-                        return thaw(typed);
-                    }
+                    const typed = try typedZonValue(ev.r, target, t, ev.quota);
+                    if (typed.val == null) return error.Abort;
+                    return thaw(typed);
                 }
             };
             return thaw(tv);

@@ -14434,6 +14434,42 @@ test "@import of a typed zon file evaluates tuples, enums, unions, vectors, and 
     }
 }
 
+test "@import of a typed zon file lowers scalar roots through result types" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try w.add("/p/int.zon", "5");
+    _ = try w.add("/p/bool.zon", "true");
+    _ = try w.add("/p/union.zon", ".stop");
+    const src =
+        \\const Action = union(enum) { count: u8, stop: void };
+        \\const ptr_value: *const u8 = @import("int.zon");
+        \\const opt_ptr_value: ?*const u8 = @import("int.zon");
+        \\const ptr_ptr_value: *const *const u8 = @import("int.zon");
+        \\const bool_ptr_value: *const bool = @import("bool.zon");
+        \\const union_value: Action = @import("union.zon");
+        \\const pointed = ptr_value.*;
+        \\const opt_pointed = opt_ptr_value.?.*;
+        \\const pointed_twice = ptr_ptr_value.*.*;
+        \\const bool_pointed = bool_ptr_value.*;
+        \\const union_name = @tagName(union_value);
+    ;
+    const f = try w.add("/p/main.zig", src);
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "pointed", "u8 = 5" },
+        .{ "opt_pointed", "u8 = 5" },
+        .{ "pointed_twice", "u8 = 5" },
+        .{ "bool_pointed", "bool = true" },
+        .{ "union_name", "*const [4:0]u8 = \"stop\"" },
+    };
+    for (cases) |c| {
+        testing.expectEqualStrings(c[1], try typeAt(&w, f.file, src, c[0], 0)) catch |err| {
+            std.debug.print("type of `{s}`\n", .{c[0]});
+            return err;
+        };
+    }
+}
+
 test "@import of a typed zon file has no value for invalid initializers" {
     var w: World = undefined;
     try w.init();

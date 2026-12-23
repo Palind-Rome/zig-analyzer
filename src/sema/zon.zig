@@ -35,18 +35,6 @@ pub fn lower(gpa: Allocator, ip: *InternPool, file: FileId, text: []const u8) Al
     return l.node(.root, 0);
 }
 
-/// With a result type, the compiler parses ZON according to the result type. When the value
-/// without a result type is a scalar (bool, null, integer, float, enum literal), converting it to
-/// the result type gives the same result as parsing according to the result type; strings, tuples
-/// and structs can be parsed according to the result type into slices, arrays, pointers or structs
-/// with default values, which conversion cannot produce
-pub fn isScalar(ty: Index) bool {
-    return switch (ty) {
-        .bool_type, .null_type, .comptime_int_type, .comptime_float_type, .enum_literal_type => true,
-        else => false,
-    };
-}
-
 /// Parses and runs ZonGen; null when there are errors. The official parser recurses level by
 /// level: as in `live.check`, the thread to run on is chosen by nesting depth
 fn generate(gpa: Allocator, source: [:0]const u8) Allocator.Error!?Zoir {
