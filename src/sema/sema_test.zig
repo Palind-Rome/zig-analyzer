@@ -14326,9 +14326,8 @@ test "@import of a zon file is its value in inference and comptime evaluation" {
         .{ "second_value", "comptime_int = 2" },
         // Scalars are converted to the result type
         .{ "five_value", "u32 = 5" },
-        // Structs are parsed according to the result type, not converted from the anonymous
-        // value: the value cannot be evaluated
-        .{ "port_value", "u16" },
+        // The interpreter evaluates the struct with the result type of the import
+        .{ "port_value", "u16 = 8080" },
         .{ "big", "comptime_int = 340282366920938463463374607431768211456" },
     };
     for (cases) |c| {

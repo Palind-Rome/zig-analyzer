@@ -359,6 +359,21 @@ pub fn exprValue(r: *Resolver, file: FileId, item: u32, body: *const Body, e: Ex
     return ev.toTyped(v) catch |err| giveUp(err);
 }
 
+/// Evaluates a ZON root with the result type of this import site. The caller checks
+/// ZonValue first to reject invalid ZON. Evaluating the root directly avoids the
+/// import-site inference cycle through ZonResultType.
+pub fn typedZonValue(r: *Resolver, file: FileId, want: Index, quota: u32) Error!TypedValue {
+    const only_type: TypedValue = .{ .ty = want };
+    const tree = try r.itemTree(file);
+    const item: u32 = for (tree.items, 0..) |it, i| {
+        if (it.kind == .zon) break @intCast(i);
+    } else return only_type;
+    const body = try r.body(file, item);
+    const root = body.value orelse return only_type;
+    const tv = try exprValue(r, file, item, body, root, null, &.{}, want, quota);
+    return if (tv.ty == want) tv else only_type;
+}
+
 pub const StringOrigin = struct {
     file: FileId,
     /// Member containing the literal (index into `ItemTree.items`)
@@ -4888,8 +4903,14 @@ const Evaluator = struct {
             const tv = try queries.importValue(ev.r, target);
             if (tv.ty == .unknown) return error.Abort;
             // With a result type, the compiler parses ZON according to the result type: values
-            // other than scalars cannot be produced by conversion (see `zon.isScalar`)
-            if (ev.r.isZon(target)) if (want) |t| if (t != .unknown and t != tv.ty and !zon.isScalar(tv.ty)) return error.Abort;
+            // other than scalars need to be evaluated as the result type (see `zon.isScalar`)
+            if (ev.r.isZon(target)) if (want) |t| {
+                if (t != .unknown and t != tv.ty and !zon.isScalar(tv.ty)) {
+                    const typed = try typedZonValue(ev.r, target, t, ev.quota);
+                    if (typed.val == null) return error.Abort;
+                    return thaw(typed);
+                }
+            };
             return thaw(tv);
         }
         if (eq(u8, name, "@embedFile")) {

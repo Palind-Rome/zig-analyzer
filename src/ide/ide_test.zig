@@ -2983,13 +2983,13 @@ test "zon imports with a result type take the result type" {
     var r = resolver(&w, &ctx);
     try testing.expectEqualStrings("port host verbose", try memberLabels(&w, &r, file, text, "cfg.port"));
     const hovers = [_]struct { []const u8, []const u8 }{
-        .{ "cfg:", "const cfg: Cfg" },
+        // The value is the literal parsed as `Cfg`, with the default of the missing field
+        .{ "cfg:", "const cfg: Cfg = .{ .port = 8080, .host = \"localhost\", .verbose = false }" },
         // The value of a scalar is the same as the result of parsing according to the result type
         .{ "n:", "const n: u32 = 5" },
         .{ "level:", "const level: Level = .debug" },
-        // The argument is parsed as `Cfg`, not as the value of an anonymous struct: the value
-        // cannot be evaluated
-        .{ "port =", "const port: u16" },
+        // The argument is parsed as `Cfg`, not as the value of an anonymous struct
+        .{ "port =", "const port: u16 = 8080" },
     };
     for (hovers) |c| {
         const info = try hover.hover(&r, file, @intCast(std.mem.indexOf(u8, text, c[0]).?), &.{}, .count) orelse return error.NoHover;
@@ -2997,6 +2997,43 @@ test "zon imports with a result type take the result type" {
             std.debug.print("hover at `{s}`\n", .{c[0]});
             return err;
         };
+    }
+}
+
+test "an import selected by a typed zon configuration resolves across files" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try w.add("/p/hal.zig", "pub const pins = 42;\n");
+    _ = try w.add("/p/microzig.zig",
+        \\const Config = struct { has_hal: bool, name: []const u8, extra: u8 = 3 };
+        \\pub const config: Config = @import("config.zon");
+        \\pub const hal = if (config.has_hal) @import("hal.zig") else void;
+        \\
+    );
+    const text =
+        \\const microzig = @import("microzig.zig");
+        \\const rp2xxx = microzig.hal;
+        \\fn run() void {
+        \\    _ = rp2xxx.pins;
+        \\}
+        \\
+    ;
+    const file = (try w.add("/p/main.zig", text)).file;
+    const steps = [_]struct { zon: []const u8, members: []const u8, declaration: []const u8 }{
+        .{ .zon = ".{ .has_hal = true, .name = \"rp2xxx\" }", .members = "pins", .declaration = "const rp2xxx: type = hal" },
+        .{ .zon = ".{ .has_hal = false, .name = \"rp2xxx\" }", .members = "", .declaration = "const rp2xxx: type = void" },
+    };
+    for (steps) |step| {
+        _ = try w.add("/p/config.zon", step.zon);
+        var ctx = w.db.beginRead(w.arena.allocator());
+        defer ctx.end();
+        var r = resolver(&w, &ctx);
+        try testing.expectEqualStrings(step.members, try memberLabels(&w, &r, file, text, "rp2xxx.pins"));
+        const pos: u32 = @intCast(std.mem.indexOf(u8, text, "rp2xxx =").?);
+        const info = try hover.hover(&r, file, pos, &.{}, .count) orelse return error.NoHover;
+        const expected = try std.fmt.allocPrint(w.arena.allocator(), "```zig\n{s}\n```", .{step.declaration});
+        try testing.expectStringStartsWith(info.text, expected);
     }
 }
 
