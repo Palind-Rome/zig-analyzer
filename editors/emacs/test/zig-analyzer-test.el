@@ -335,6 +335,19 @@
             (kill-buffer view)))
       (kill-buffer source))))
 
+(ert-deftest zig-analyzer-view-quit-passes-kill-argument ()
+  (let ((view (zig-analyzer-test--view 'syntaxTree "root@0..5\n"))
+        (seen 'unset))
+    (unwind-protect
+        (with-current-buffer view
+          (cl-letf (((symbol-function 'quit-window)
+                     (lambda (&optional kill) (setq seen kill))))
+            (zig-analyzer-view-quit t)
+            (should (eq seen t))
+            (zig-analyzer-view-quit)
+            (should-not seen)))
+      (kill-buffer view))))
+
 (ert-deftest zig-analyzer-check-for-updates-uses-view-server ()
   (let (seen)
     (cl-letf (((symbol-function 'eglot-current-server) (lambda () nil))

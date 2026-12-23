@@ -1007,11 +1007,12 @@ row, both lists, and INDENT starts each line."
   (when zig-analyzer--view-refresh
     (funcall zig-analyzer--view-refresh)))
 
-(defun zig-analyzer-view-quit ()
-  "Close this view and remove its range highlight from the source buffer."
-  (interactive)
+(defun zig-analyzer-view-quit (&optional kill)
+  "Close this view and remove its range highlight from the source buffer.
+With prefix argument KILL, also kill the view buffer, like `quit-window'."
+  (interactive "P")
   (zig-analyzer--view-clear-range)
-  (quit-window))
+  (quit-window kill))
 
 (defvar zig-analyzer-view-mode-map
   (let ((map (make-sparse-keymap)))
