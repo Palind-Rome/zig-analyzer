@@ -4649,10 +4649,9 @@ const Evaluator = struct {
     const PlaceThrough = struct { ref: Ref, ptr_ty: ?Index = null };
 
     /// The anonymous constant a comptime-known array, vector or tuple value is materialized as
-    /// in the compiler when a place inside it is taken; null when it already has a place, when it
-    /// is not such a value, or when its identity is not its type and value alone.
+    /// in the compiler when a place inside it is taken; null when it is not such a value or its
+    /// identity is not its type and value alone.
     fn anonymousSequencePlace(ev: *Evaluator, v: Val) EvalError!?Ref {
-        if (v.v == .ref) return null;
         switch (ev.ip.key(v.ty)) {
             .array_type, .vector_type, .tuple_type => {},
             else => return null,

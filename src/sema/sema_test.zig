@@ -12388,6 +12388,24 @@ test "comptime evaluation: & through call results, held pointers and function bo
     });
 }
 
+test "comptime evaluation: indexing an array temporary points into its anonymous constant" {
+    try expectTypes(
+        \\fn arr() [2]u8 {
+        \\    return .{ 0, 1 };
+        \\}
+        \\fn check() bool {
+        \\    const p = &arr()[1];
+        \\    const q = &arr()[1];
+        \\    if (p != q) return false;
+        \\    const scalar = &@as(u8, 1);
+        \\    return p != scalar;
+        \\}
+        \\const identity = check();
+    , &.{
+        .{ "identity", "bool = true" },
+    });
+}
+
 test "comptime evaluation: slices of interpreter storage read elements in place" {
     // Guards against copying the whole range when taking an element or the length of a slice:
     // a loop that slices repeatedly (a common pattern in comptime tokenizers) would allocate in
