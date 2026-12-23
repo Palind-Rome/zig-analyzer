@@ -363,9 +363,25 @@ fn exprValueMode(r: *Resolver, file: FileId, item: u32, body: *const Body, e: Ex
     return ev.toTyped(v) catch |err| giveUp(err);
 }
 
+/// Whether the ZON text of `file` has a value of result type `want` in the compiler.
+/// The untyped value already records whether the text is a tuple, a named struct, or a
+/// scalar, so checking it against the result type keeps invalid initializers from being
+/// coerced by the ordinary Zig rules the interpreter uses for valid source.
+pub fn zonValueHasType(r: *Resolver, file: FileId, want: Index) Error!bool {
+    const actual = try queries.importValue(r, file);
+    if (actual.ty == .unknown or actual.val == null) return false;
+    var arena: std.heap.ArenaAllocator = .init(r.ctx.db.gpa);
+    defer arena.deinit();
+    var ev: Evaluator = .{ .r = r, .ip = r.ctx.db.env.ip, .a = arena.allocator(), .arena = &arena };
+    defer ev.deinit();
+    var visited: std.AutoHashMapUnmanaged(Index, void) = .empty;
+    if (!try ev.zonTypeValid(want, null, &visited)) return false;
+    return ev.zonShapeValid(want, actual);
+}
+
 /// Evaluates a ZON root with the result type of this import site. The caller checks
-/// ZonValue first to reject invalid ZON. Evaluating the root directly avoids the
-/// import-site inference cycle through ZonResultType.
+/// `zonValueHasType` first. Evaluating the root directly avoids the import-site inference
+/// cycle through ZonResultType.
 pub fn typedZonValue(r: *Resolver, file: FileId, want: Index, quota: u32) Error!TypedValue {
     const only_type: TypedValue = .{ .ty = want };
     const tree = try r.itemTree(file);
@@ -1909,6 +1925,241 @@ const Evaluator = struct {
         const res = try ev.r.ctx.get(queries.Infer, .{ .owner = owner, .mode = .full, .inst = inst });
         if (@backingInt(default) < res.exprs.len) if (res.exprs[@backingInt(default)].val) |v| return try ev.coerce(Val.of(res.exprs[@backingInt(default)].ty, v), field.ty);
         return thaw(try ownerValue(ev.r, owner, inst, field.ty));
+    }
+
+    // ── Typed ZON validation ─────────────────────────────────────────
+
+    /// Whether values of type `t` are available in ZON. Containers are the only types that can
+    /// recurse, so only they need cycle protection.
+    fn zonTypeValid(ev: *Evaluator, t: Index, parent_optional: ?Index, visited: *std.AutoHashMapUnmanaged(Index, void)) Error!bool {
+        const ip = ev.ip;
+        if (t == .unknown) return false;
+        switch (ip.key(t)) {
+            .simple_type => |s| return switch (s) {
+                .bool, .comptime_int, .comptime_float, .null, .enum_literal, .usize, .isize, .c_char, .c_short, .c_ushort, .c_int, .c_uint, .c_long, .c_ulong, .c_longlong, .c_ulonglong, .f16, .f32, .f64, .f80, .f128, .c_longdouble => true,
+                else => false,
+            },
+            .int_type => return true,
+            .optional_type => |child| {
+                if (parent_optional != null) return false;
+                return ev.zonTypeValid(child, t, visited);
+            },
+            .ptr_type => |p| {
+                if (!p.is_const) return false;
+                return switch (p.size) {
+                    .one => try ev.zonTypeValid(p.child, parent_optional, visited),
+                    .slice => try ev.zonTypeValid(p.child, null, visited),
+                    .many, .c => false,
+                };
+            },
+            .array_type => |a| return ev.zonTypeValid(a.child, null, visited),
+            .vector_type => |v| return ev.zonTypeValid(v.child, null, visited),
+            .tuple_type => |tt| {
+                for (tt.types) |child| if (!try ev.zonTypeValid(child, null, visited)) return false;
+                return true;
+            },
+            .anon_struct_type => |s| {
+                for (s.types) |child| if (!try ev.zonTypeValid(child, null, visited)) return false;
+                return true;
+            },
+            .union_tag_type => return true,
+            .container_type => |c| {
+                switch (c.kind) {
+                    .@"enum" => return true,
+                    .@"opaque" => return false,
+                    else => {},
+                }
+                if (visited.contains(t)) return true;
+                try visited.put(ev.a, t, {});
+                const fields = try ev.fieldsOf(t) orelse return false;
+                for (fields) |fl| {
+                    if (c.kind == .@"union" and fl.ty == .void_type) continue;
+                    if (!try ev.zonTypeValid(fl.ty, null, visited)) return false;
+                }
+                return true;
+            },
+            .reified_type => |rt| {
+                if (rt.kind == .@"enum") return true;
+                if (visited.contains(t)) return true;
+                try visited.put(ev.a, t, {});
+                for (rt.types) |child| {
+                    if (rt.kind == .@"union" and child == .void_type) continue;
+                    if (!try ev.zonTypeValid(child, null, visited)) return false;
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Field `i` of the untyped ZON value. ZON fields are comptime fields, so their values are
+    /// part of the literal type even when the aggregate value uses the compact bytes form.
+    fn zonTypeField(ip: *InternPool, t: Index, i: usize) ?TypedValue {
+        switch (ip.key(t)) {
+            .tuple_type => |tt| {
+                if (i >= tt.types.len) return null;
+                return .{ .ty = tt.types[i], .val = zonTypeFieldValue(tt.values, i) };
+            },
+            .anon_struct_type => |s| {
+                if (i >= s.types.len) return null;
+                return .{ .ty = s.types[i], .val = zonTypeFieldValue(s.values, i) };
+            },
+            else => return null,
+        }
+    }
+
+    fn zonTypeFieldValue(values: []const Index, i: usize) ?Index {
+        if (i >= values.len) return null;
+        const v = values[i];
+        return if (v == .unknown or v == .runtime) null else v;
+    }
+
+    /// A string literal of a `.zon` file before a result type is applied.
+    fn zonStringType(ip: *InternPool, t: Index) bool {
+        const p = switch (ip.key(t)) {
+            .ptr_type => |p| p,
+            else => return false,
+        };
+        if (p.size != .one) return false;
+        return switch (ip.key(p.child)) {
+            .array_type => |a| a.child == .u8_type,
+            else => false,
+        };
+    }
+
+    /// Whether a slice type takes a string literal in typed ZON.
+    fn zonSliceStringValid(ip: *InternPool, p: InternPool.PtrType) bool {
+        if (p.child != .u8_type) return false;
+        if (p.attrs.alignment != .natural and (p.attrs.alignment.bytes() orelse 0) != 1) return false;
+        if (p.sentinel) |sentinel| {
+            const x = value.intOf(ip, sentinel) orelse return false;
+            if (x != 0) return false;
+        }
+        return true;
+    }
+
+    /// Whether the untyped ZON value `actual` has the shape typed ZON requires for `want`.
+    /// Numeric ranges and exactness are left to evaluation; this check rejects shapes that
+    /// ordinary Zig coercion would otherwise retag, such as null as a bool or a named struct
+    /// as an array.
+    fn zonShapeValid(ev: *Evaluator, want: Index, actual: TypedValue) Error!bool {
+        const ip = ev.ip;
+        if (want == .unknown or actual.ty == .unknown) return false;
+        if (want == .bool_type) return actual.ty == .bool_type;
+        if (want == .null_type) return actual.ty == .null_type;
+        if (want == .enum_literal_type) return actual.ty == .enum_literal_type;
+        if (ip.isInt(want) or ip.isFloat(want)) return actual.ty == .comptime_int_type or actual.ty == .comptime_float_type;
+        if (value.isEnumType(ip, want)) {
+            if (actual.ty != .enum_literal_type) return false;
+            const x = actual.val orelse return false;
+            const name = switch (ip.key(x)) {
+                .enum_literal => |n| n,
+                else => return false,
+            };
+            return ev.isEnumMember(want, name);
+        }
+        switch (ip.key(want)) {
+            .optional_type => |child| {
+                if (actual.ty == .null_type) return true;
+                return ev.zonShapeValid(child, actual);
+            },
+            .ptr_type => |p| switch (p.size) {
+                .one => return ev.zonShapeValid(p.child, actual),
+                .slice => {
+                    if (zonStringType(ip, actual.ty) and zonSliceStringValid(ip, p)) return true;
+                    // Only string literals initialize sentinel-terminated slices.
+                    if (p.sentinel != null) return false;
+                    return ev.zonSequenceShapeValid(p.child, actual, null);
+                },
+                .many, .c => return false,
+            },
+            .array_type => |a| return ev.zonSequenceShapeValid(a.child, actual, a.len),
+            .vector_type => |v| return ev.zonSequenceShapeValid(v.child, actual, v.len),
+            .tuple_type => |tt| return ev.zonTupleShapeValid(tt.types, actual),
+            .container_type, .reified_type, .anon_struct_type => {
+                if (ev.isUnion(want)) return ev.zonUnionShapeValid(want, actual);
+                return ev.zonStructShapeValid(want, actual);
+            },
+            else => return false,
+        }
+    }
+
+    fn zonSequenceShapeValid(ev: *Evaluator, child: Index, actual: TypedValue, len: ?u64) Error!bool {
+        const tt = switch (ev.ip.key(actual.ty)) {
+            .tuple_type => |tt| tt,
+            else => return false,
+        };
+        if (len) |n| if (n != tt.types.len) return false;
+        for (0..tt.types.len) |i| {
+            const field = zonTypeField(ev.ip, actual.ty, i) orelse return false;
+            if (!try ev.zonShapeValid(child, field)) return false;
+        }
+        return true;
+    }
+
+    fn zonTupleShapeValid(ev: *Evaluator, types: []const Index, actual: TypedValue) Error!bool {
+        const tt = switch (ev.ip.key(actual.ty)) {
+            .tuple_type => |tt| tt,
+            else => return false,
+        };
+        if (tt.types.len != types.len) return false;
+        for (types, 0..) |child, i| {
+            const field = zonTypeField(ev.ip, actual.ty, i) orelse return false;
+            if (!try ev.zonShapeValid(child, field)) return false;
+        }
+        return true;
+    }
+
+    fn zonStructShapeValid(ev: *Evaluator, want: Index, actual: TypedValue) Error!bool {
+        const ip = ev.ip;
+        var names: []const []const u8 = &.{};
+        switch (ip.key(actual.ty)) {
+            .anon_struct_type => |s| names = s.names,
+            .tuple_type => |tt| if (tt.types.len != 0) return false,
+            else => return false,
+        }
+        const fields = try ev.fieldsOf(want) orelse return false;
+        const seen = try ev.a.alloc(bool, fields.len);
+        @memset(seen, false);
+        for (names, 0..) |name, i| {
+            const index = try ev.fieldIndex(want, name) orelse return false;
+            seen[index] = true;
+            const field = zonTypeField(ip, actual.ty, i) orelse return false;
+            if (!try ev.zonShapeValid(fields[index].ty, field)) return false;
+        }
+        for (fields, seen) |fl, found| {
+            if (!found and !try ev.zonFieldHasDefault(want, fl)) return false;
+        }
+        return true;
+    }
+
+    fn zonUnionShapeValid(ev: *Evaluator, want: Index, actual: TypedValue) Error!bool {
+        const ip = ev.ip;
+        if (actual.ty == .enum_literal_type) {
+            const x = actual.val orelse return false;
+            const name = switch (ip.key(x)) {
+                .enum_literal => |n| n,
+                else => return false,
+            };
+            return (try ev.unionFieldType(want, name)) == .void_type;
+        }
+        const s = switch (ip.key(actual.ty)) {
+            .anon_struct_type => |s| s,
+            else => return false,
+        };
+        if (s.names.len != 1) return false;
+        const field_ty = try ev.unionFieldType(want, s.names[0]);
+        if (field_ty == .unknown or field_ty == .void_type) return false;
+        const payload = zonTypeField(ip, actual.ty, 0) orelse return false;
+        return ev.zonShapeValid(field_ty, payload);
+    }
+
+    fn zonFieldHasDefault(ev: *Evaluator, t: Index, field: Field) Error!bool {
+        const item = field.item orelse return false;
+        const ns = try queries.namespaceOfType(ev.r, t) orelse return false;
+        const owner = try ev.r.ownerKey(ns.file, item);
+        const body = try ev.r.ctx.get(hir.ItemBody, owner);
+        return body.value != null;
     }
 
     // ── Evaluation ───────────────────────────────────────────────────
@@ -4990,13 +5241,17 @@ const Evaluator = struct {
             const target = try ev.r.importTarget(f.file, f.body, args) orelse return error.Abort;
             const tv = try queries.importValue(ev.r, target);
             if (tv.ty == .unknown) return error.Abort;
-            // With a result type, the compiler parses ZON according to the result type: values
-            // other than scalars need to be evaluated as the result type (see `zon.isScalar`)
+            // With a result type, the compiler parses ZON according to the result type. Values
+            // other than scalars are evaluated as the result type (see `zon.isScalar`); invalid
+            // typed values have no value.
             if (ev.r.isZon(target)) if (want) |t| {
-                if (t != .unknown and t != tv.ty and !zon.isScalar(tv.ty)) {
-                    const typed = try typedZonValue(ev.r, target, t, ev.quota);
-                    if (typed.val == null) return error.Abort;
-                    return thaw(typed);
+                if (t != .unknown and t != tv.ty) {
+                    if (!try zonValueHasType(ev.r, target, t)) return error.Abort;
+                    if (!zon.isScalar(tv.ty)) {
+                        const typed = try typedZonValue(ev.r, target, t, ev.quota);
+                        if (typed.val == null) return error.Abort;
+                        return thaw(typed);
+                    }
                 }
             };
             return thaw(tv);

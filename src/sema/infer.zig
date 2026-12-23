@@ -2012,14 +2012,15 @@ const Inferrer = struct {
             for (args) |a| _ = try inf.infer(a, null);
             const target = try inf.r.importTarget(inf.file, inf.body, args) orelse return .unknown;
             const tv = try queries.importValue(inf.r, target);
-            // With a result type, the compiler parses ZON according to the result type: for values
-            // other than scalars, the value is the root expression of the file inferred with the
-            // result type (see `zon.isScalar`)
+            // With a result type, the compiler parses ZON according to the result type. Scalars
+            // take the ordinary coercion below; other values are the root expression evaluated
+            // with the result type (see `zon.isScalar`). Invalid typed values stay type-only.
             if (inf.r.isZon(target)) if (expected) |want| {
                 if (inf.dead == 0) try inf.zon_imports.append(inf.scratch, .{ .file = target, .ty = want });
-                if (want != .unknown and want != tv.ty and !zon.isScalar(tv.ty)) {
+                if (want != .unknown and want != tv.ty) {
                     if (tv.ty == .unknown or inf.dead != 0 or inf.r.ctx.incomplete()) return .{ .ty = want };
-                    return try eval.typedZonValue(inf.r, target, want, inf.branchQuota());
+                    if (!try eval.zonValueHasType(inf.r, target, want)) return .{ .ty = want };
+                    if (!zon.isScalar(tv.ty)) return try eval.typedZonValue(inf.r, target, want, inf.branchQuota());
                 }
             };
             return tv;

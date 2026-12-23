@@ -14388,6 +14388,118 @@ test "@import of a typed zon file evaluates slice and pointer fields" {
     }
 }
 
+test "@import of a typed zon file evaluates tuples, enums, unions, vectors, and defaults" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try w.add("/p/cfg.zon", ".{ .tuple = .{ 42, true }, .mode = .debug, .count = .{ .count = 7 }, .stop = .stop, .opt_bool = null, .vec = .{ 1, 2 } }");
+    const src =
+        \\const Mode = enum { debug, info };
+        \\const Action = union(enum) { count: u8, stop: void };
+        \\const Cfg = struct {
+        \\    tuple: struct { u8, bool },
+        \\    mode: Mode,
+        \\    count: Action,
+        \\    stop: Action,
+        \\    opt_bool: ?bool,
+        \\    vec: @Vector(2, u8),
+        \\    defaulted: u8 = 3,
+        \\};
+        \\const cfg: Cfg = @import("cfg.zon");
+        \\const tuple_first = cfg.tuple[0];
+        \\const tuple_second = cfg.tuple[1];
+        \\const mode_is_debug = cfg.mode == .debug;
+        \\const count_name = @tagName(cfg.count);
+        \\const stop_name = @tagName(cfg.stop);
+        \\const opt_is_null = cfg.opt_bool == null;
+        \\const vec_first = cfg.vec[0];
+        \\const defaulted_value = cfg.defaulted;
+    ;
+    const f = try w.add("/p/main.zig", src);
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "tuple_first", "u8 = 42" },
+        .{ "tuple_second", "bool = true" },
+        .{ "mode_is_debug", "bool = true" },
+        .{ "count_name", "*const [5:0]u8 = \"count\"" },
+        .{ "stop_name", "*const [4:0]u8 = \"stop\"" },
+        .{ "opt_is_null", "bool = true" },
+        .{ "vec_first", "u8 = 1" },
+        .{ "defaulted_value", "u8 = 3" },
+    };
+    for (cases) |c| {
+        testing.expectEqualStrings(c[1], try typeAt(&w, f.file, src, c[0], 0)) catch |err| {
+            std.debug.print("type of `{s}`\n", .{c[0]});
+            return err;
+        };
+    }
+}
+
+test "@import of a typed zon file has no value for invalid initializers" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try w.add("/p/named_slice.zon", ".{ .x = .{ .enabled = true } }");
+    _ = try w.add("/p/null_bool.zon", ".{ .x = null }");
+    _ = try w.add("/p/named_array.zon", ".{ .x = .{ .enabled = true } }");
+    _ = try w.add("/p/string_array.zon", ".{ .x = \"hi\" }");
+    _ = try w.add("/p/union_payload.zon", ".x");
+    _ = try w.add("/p/missing_enum.zon", ".missing");
+    _ = try w.add("/p/zstr_list.zon", ".{ 'h', 'i' }");
+    _ = try w.add("/p/bool.zon", "null");
+    _ = try w.add("/p/nested_opt.zon", "true");
+    _ = try w.add("/p/mutable_ptr.zon", "1");
+    _ = try w.add("/p/out_of_range.zon", "256");
+    _ = try w.add("/p/fractional_int.zon", "1.5");
+    const src =
+        \\const SliceCfg = struct { x: []const bool };
+        \\const NullCfg = struct { x: bool };
+        \\const ArrayCfg = struct { x: [1]bool };
+        \\const StringCfg = struct { x: [2]u8 };
+        \\const Action = union(enum) { x: bool, y: void };
+        \\const Mode = enum { debug, info };
+        \\const slice_cfg: SliceCfg = @import("named_slice.zon");
+        \\const null_cfg: NullCfg = @import("null_bool.zon");
+        \\const array_cfg: ArrayCfg = @import("named_array.zon");
+        \\const string_cfg: StringCfg = @import("string_array.zon");
+        \\const union_cfg: Action = @import("union_payload.zon");
+        \\const enum_cfg: Mode = @import("missing_enum.zon");
+        \\const zstr_cfg: [:0]const u8 = @import("zstr_list.zon");
+        \\const slice_value = slice_cfg.x[0];
+        \\const null_value = null_cfg.x;
+        \\const array_value = array_cfg.x[0];
+        \\const string_value = string_cfg.x[0];
+        \\const union_is_x = union_cfg == .x;
+        \\const enum_is_debug = enum_cfg == .debug;
+        \\const zstr_value = zstr_cfg[0];
+        \\const root_value: bool = @import("bool.zon");
+        \\const nested_opt_value: ??bool = @import("nested_opt.zon");
+        \\const mutable_ptr_value: *u8 = @import("mutable_ptr.zon");
+        \\const range_value: u8 = @import("out_of_range.zon");
+        \\const fractional_value: u8 = @import("fractional_int.zon");
+    ;
+    const f = try w.add("/p/main.zig", src);
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "slice_value", "bool" },
+        .{ "null_value", "bool" },
+        .{ "array_value", "bool" },
+        .{ "string_value", "u8" },
+        .{ "union_is_x", "bool" },
+        .{ "enum_is_debug", "bool" },
+        .{ "zstr_value", "u8" },
+        .{ "root_value", "bool" },
+        .{ "nested_opt_value", "??bool" },
+        .{ "mutable_ptr_value", "*u8" },
+        .{ "range_value", "u8" },
+        .{ "fractional_value", "u8" },
+    };
+    for (cases) |c| {
+        testing.expectEqualStrings(c[1], try typeAt(&w, f.file, src, c[0], 0)) catch |err| {
+            std.debug.print("type of `{s}`\n", .{c[0]});
+            return err;
+        };
+    }
+}
+
 test "types of zon values are the same only for the same literal of the same file" {
     var w: World = undefined;
     try w.init();
