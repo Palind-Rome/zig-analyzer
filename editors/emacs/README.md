@@ -105,12 +105,21 @@ in the project root takes precedence over these settings.
 
 ## Commands
 
-`M-x zig-analyzer-status` (queries and memory), `zig-analyzer-file-status` (how the server treats
+`M-x zig-analyzer-status` (the server's health, then queries and memory), `zig-analyzer-file-status` (how the server treats
 the current file), `zig-analyzer-packages` (the `build.zig.zon` of each workspace root and its
 dependencies), `zig-analyzer-syntax-tree`, and `zig-analyzer-module-graph` open a view of the
 server's answer. In a view, `RET` follows the line at point to its file, module, or source range;
 in the syntax tree, the range of the node at point is highlighted in the source buffer. `g`
 requests the view again and `q` closes it.
+
+The status view starts with the health of the server: its one-line summary, the server version, the
+`zig` in use (path, version, and whether it is supported), the state of each project (with the
+reason when its configuration failed), the current problems, and the recent warnings, which stay
+listed after they no longer apply. The performance statistics follow. A server without
+`zig-analyzer/health` shows a note instead and the statistics only.
+`zig-analyzer-copy-health-report` copies the same information as plain text to the kill ring, with
+the home directory written as `~`, to paste into an issue. It copies only when you run it.
+
 `zig-analyzer-install-server` downloads and installs a checked release,
 `zig-analyzer-check-for-updates` checks for a newer release,
 `zig-analyzer-reload-workspace` reruns `build.zig` and reloads the projects,
