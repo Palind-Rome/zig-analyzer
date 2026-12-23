@@ -147,7 +147,7 @@ function! zig_analyzer#complete(lead, line, pos) abort
     call remove(l:words, -1)
   endif
   if empty(l:words)
-    let l:names = sort(keys(s:commands) + ['install', 'checkUpdates', 'reloadWorkspace', 'restart'])
+    let l:names = sort(keys(s:commands) + ['install', 'checkUpdates', 'copyReport', 'reloadWorkspace', 'restart'])
   elseif l:words[0] ==# 'install'
     let l:names = ['latest'] + copy(g:zig_analyzer#install#optimize_modes)
   else
@@ -171,6 +171,14 @@ function! zig_analyzer#command(name, ...) abort
   endif
   if a:0 > 0
     call s:error(a:name . ' takes no arguments')
+    return
+  endif
+  if a:name ==# 'copyReport'
+    call zig_analyzer#health#report(function('zig_analyzer#request'), function('s:copied'))
+    return
+  endif
+  if a:name ==# 'status'
+    call zig_analyzer#health#status(function('zig_analyzer#request'), function('s:show_status'))
     return
   endif
   if a:name ==# 'reloadWorkspace'
@@ -197,6 +205,23 @@ function! zig_analyzer#command(name, ...) abort
   let l:params = l:needs_file ? s:document() : v:null
   let l:source = a:name ==# 'syntaxTree' ? bufnr('%') : -1
   call zig_analyzer#request('zig-analyzer/' . a:name, l:params, function('s:show', [a:name, l:title, l:source]))
+endfunction
+
+function! s:show_status(combined, error) abort
+  if !empty(a:error)
+    call s:report(a:error)
+    return
+  endif
+  call zig_analyzer#view#show('status', 'status', a:combined, -1)
+endfunction
+
+function! s:copied(report, error) abort
+  if !empty(a:error)
+    call s:report(a:error)
+    return
+  endif
+  let l:set = zig_analyzer#health#copy(a:report)
+  echomsg 'zig-analyzer: health report copied to register ' . join(l:set, ', ')
 endfunction
 
 function! s:report(error) abort
