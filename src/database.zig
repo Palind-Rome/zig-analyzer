@@ -82,6 +82,7 @@ pub const Db = engine.Engine(*const Env, &.{
     sema.CapturedVar,
     sema.SignatureInst,
     sema.DeclType,
+    sema.FieldDefault,
     sema.CallEval,
     sema.ComptimeOnly,
     sema.ErrorSetOf,

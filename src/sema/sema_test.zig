@@ -14493,6 +14493,19 @@ test "@import of a typed zon file checks comptime field defaults" {
     _ = try w.add("/p/positional_nested_string.zon", ".{ .inner = .{ .name = .{ 104, 105 } } }");
     _ = try w.add("/p/pos_zero.zon", ".{ .x = 0.0 }");
     _ = try w.add("/p/neg_zero.zon", ".{ .x = -0.0 }");
+    _ = try w.add("/p/tuple_slice_good.zon", ".{ \"hi\", 2 }");
+    _ = try w.add("/p/tuple_slice_cross_bad.zon", ".{ .{ 104, 105 }, 2 }");
+    _ = try w.add("/p/array_default_string_bad.zon", ".{ .s = \"hi\" }");
+    _ = try w.add("/p/array_default_array_good.zon", ".{ .s = .{ 104, 105 } }");
+    _ = try w.add("/p/scalar_pointer_good.zon", ".{ .p = 1 }");
+    _ = try w.add("/p/scalar_pointer_bad.zon", ".{ .p = 2 }");
+    _ = try w.add("/p/decl_pointer_bad.zon", ".{ .p = 1 }");
+    _ = try w.add("/p/decl_pointer_default.zon", ".{}");
+    _ = try w.add("/p/subpointer_bad.zon", ".{ .p = 1 }");
+    _ = try w.add("/p/nested_slices_good.zon", ".{ .x = .{ .{ 104, 105 } } }");
+    _ = try w.add("/p/nested_slices_cross_bad.zon", ".{ .x = .{ \"hi\" } }");
+    _ = try w.add("/p/union_good.zon", ".{ .u = .{ .a = 1 } }");
+    _ = try w.add("/p/union_bad.zon", ".{ .u = .{ .a = 2 } }");
     const src =
         \\const Cfg = struct { comptime flag: bool = true };
         \\const valid_cfg: Cfg = @import("valid.zon");
@@ -14522,6 +14535,27 @@ test "@import of a typed zon file checks comptime field defaults" {
         \\const neg_zero_pos_cfg: PosZeroCfg = @import("neg_zero.zon");
         \\const pos_zero_neg_cfg: NegZeroCfg = @import("pos_zero.zon");
         \\const neg_zero_neg_cfg: NegZeroCfg = @import("neg_zero.zon");
+        \\const tuple_slice_good: struct { comptime []const u8 = "hi", u8 } = @import("tuple_slice_good.zon");
+        \\const tuple_slice_cross_bad: struct { comptime []const u8 = "hi", u8 } = @import("tuple_slice_cross_bad.zon");
+        \\const ArrayDefault = struct { comptime s: []const u8 = &[_]u8{ 'h', 'i' } };
+        \\const array_default_string_bad: ArrayDefault = @import("array_default_string_bad.zon");
+        \\const array_default_array_good: ArrayDefault = @import("array_default_array_good.zon");
+        \\const ScalarPointer = struct { comptime p: *const u8 = &1 };
+        \\const scalar_pointer_good: ScalarPointer = @import("scalar_pointer_good.zon");
+        \\const scalar_pointer_bad: ScalarPointer = @import("scalar_pointer_bad.zon");
+        \\const pointed: u8 = 1;
+        \\const DeclPointer = struct { comptime p: *const u8 = &pointed };
+        \\const decl_pointer_bad: DeclPointer = @import("decl_pointer_bad.zon");
+        \\const decl_pointer_default: DeclPointer = @import("decl_pointer_default.zon");
+        \\const SubPointer = struct { comptime p: *const u8 = &@as([2]u8, .{ 0, 1 })[1] };
+        \\const subpointer_bad: SubPointer = @import("subpointer_bad.zon");
+        \\const NestedSlices = struct { comptime x: []const []const u8 = &[_][]const u8{&[_]u8{ 'h', 'i' }} };
+        \\const nested_slices_good: NestedSlices = @import("nested_slices_good.zon");
+        \\const nested_slices_cross_bad: NestedSlices = @import("nested_slices_cross_bad.zon");
+        \\const U = union(enum) { a: u8, b: void };
+        \\const UnionCfg = struct { comptime u: U = .{ .a = 1 } };
+        \\const union_good: UnionCfg = @import("union_good.zon");
+        \\const union_bad: UnionCfg = @import("union_bad.zon");
         \\const valid_flag = valid_cfg.flag;
         \\const invalid_flag = invalid_cfg.flag;
         \\const valid_first = valid_tuple[0];
@@ -14542,6 +14576,19 @@ test "@import of a typed zon file checks comptime field defaults" {
         \\const neg_zero_pos_value = neg_zero_pos_cfg.x;
         \\const pos_zero_neg_value = pos_zero_neg_cfg.x;
         \\const neg_zero_neg_value = neg_zero_neg_cfg.x;
+        \\const tuple_slice_good_second = tuple_slice_good[1];
+        \\const tuple_slice_cross_bad_second = tuple_slice_cross_bad[1];
+        \\const array_default_string_len = array_default_string_bad.s.len;
+        \\const array_default_array_len = array_default_array_good.s.len;
+        \\const scalar_pointer_good_value = scalar_pointer_good.p.*;
+        \\const scalar_pointer_bad_value = scalar_pointer_bad.p.*;
+        \\const decl_pointer_bad_value = decl_pointer_bad.p.*;
+        \\const decl_pointer_default_value = decl_pointer_default.p.*;
+        \\const subpointer_bad_value = subpointer_bad.p.*;
+        \\const nested_slices_good_len = nested_slices_good.x.len;
+        \\const nested_slices_cross_bad_len = nested_slices_cross_bad.x.len;
+        \\const union_good_a = union_good.u.a;
+        \\const union_bad_a = union_bad.u.a;
     ;
     const f = try w.add("/p/main.zig", src);
     const cases = [_]struct { []const u8, []const u8 }{
@@ -14566,6 +14613,19 @@ test "@import of a typed zon file checks comptime field defaults" {
         .{ "neg_zero_pos_value", "f32" },
         .{ "pos_zero_neg_value", "f32" },
         .{ "neg_zero_neg_value", "f32 = -0" },
+        .{ "tuple_slice_good_second", "u8 = 2" },
+        .{ "tuple_slice_cross_bad_second", "u8" },
+        .{ "array_default_string_len", "usize" },
+        .{ "array_default_array_len", "usize = 2" },
+        .{ "scalar_pointer_good_value", "u8 = 1" },
+        .{ "scalar_pointer_bad_value", "u8" },
+        .{ "decl_pointer_bad_value", "u8" },
+        .{ "decl_pointer_default_value", "u8 = 1" },
+        .{ "subpointer_bad_value", "u8" },
+        .{ "nested_slices_good_len", "usize = 1" },
+        .{ "nested_slices_cross_bad_len", "usize" },
+        .{ "union_good_a", "u8 = 1" },
+        .{ "union_bad_a", "u8" },
     };
     for (cases) |c| {
         testing.expectEqualStrings(c[1], try typeAt(&w, f.file, src, c[0], 0)) catch |err| {
@@ -14582,9 +14642,16 @@ test "tuple type identity includes comptime field defaults" {
         \\const C = struct { comptime bool = true, u8 };
         \\const differ = A == B;
         \\const same = A == C;
+        \\fn Tuple(comptime x: bool) type {
+        \\    return struct { comptime bool = x, u8 };
+        \\}
+        \\const generic_differ = Tuple(true) == Tuple(false);
+        \\const generic_same = Tuple(true) == Tuple(true);
     , &.{
         .{ "differ", "bool = false" },
         .{ "same", "bool = true" },
+        .{ "generic_differ", "bool = false" },
+        .{ "generic_same", "bool = true" },
     });
 }
 
