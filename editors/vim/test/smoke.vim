@@ -257,8 +257,17 @@ close
 
 ZigAnalyzer status
 call s:wait('bufname("%") ==# "zig-analyzer://status"', 10000)
-call s:check(getline(1) =~# '^Version \+\S' && getline(2) =~# '^Revision ', ':ZigAnalyzer status')
+call s:check(!empty(getline(1)) && getline(1) !~# '^Health' && !empty(filter(getline(1, '$'), {_, l -> l =~# '^Projects$'}))
+      \ && !empty(filter(getline(1, '$'), {_, l -> l =~# '^Revision '})), ':ZigAnalyzer status starts with the health summary')
+let s:summary = getline(1)
+" The request goes to the server of the current buffer, which the view is not
 close
+let s:health = s:request('zig-analyzer/health', v:null)
+call s:check(type(s:health) == v:t_dict && s:summary ==# s:health.summary, ':ZigAnalyzer status shows the server summary first')
+call setreg('"', '')
+ZigAnalyzer copyReport
+call s:wait('getreg(''"'') =~# "zig-analyzer"', 10000)
+call s:check(type(s:health) == v:t_dict && getreg('"') ==# s:health.report, ':ZigAnalyzer copyReport copies the health report')
 
 ZigAnalyzer fileStatus
 call s:wait('bufname("%") =~# "file-status"', 10000)

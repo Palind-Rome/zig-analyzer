@@ -406,6 +406,8 @@ jobs:
               timeout 600 "$VIM_EXE" -N -u NONE -i NONE --not-a-term -S editors/vim/test/install.vim > /dev/null || status=1
             cat "$RUNNER_TEMP/vim-install-$client.txt" || status=1
           done
+          ZA_RESULT="$RUNNER_TEMP/vim-health.txt" timeout 60 "$VIM_EXE" -N -u NONE -i NONE --not-a-term -S editors/vim/test/health.vim > /dev/null || status=1
+          cat "$RUNNER_TEMP/vim-health.txt" || status=1
           ZA_RESULT="$RUNNER_TEMP/vim-update.txt" timeout 60 "$VIM_EXE" -N -u NONE -i NONE --not-a-term -S editors/vim/test/update.vim > /dev/null || status=1
           cat "$RUNNER_TEMP/vim-update.txt" || status=1
           exit $status
