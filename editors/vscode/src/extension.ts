@@ -7,6 +7,7 @@ import {
   type ServerOptions,
   State,
 } from "vscode-languageclient/node";
+import * as healthState from "./health";
 import * as installer from "./install";
 import * as runner from "./run";
 import * as update from "./update";
@@ -22,6 +23,13 @@ let client: LanguageClient | undefined;
 /** The server command of `client` */
 let clientCommand: string | undefined;
 let statusItem: vscode.StatusBarItem;
+/** The latest health of `client`; undefined while unknown or when its server has no health request */
+let lastHealth: healthState.HealthResult | undefined;
+/** Whether the server of `client` answers `zig-analyzer/health` */
+let healthSupported = true;
+/** A health request is in flight, and another is wanted once it ends */
+let healthBusy = false;
+let healthStale = false;
 let output: vscode.OutputChannel;
 /** The open views by URI, with the document the syntax tree describes */
 const openViews = new Map<string, { view: views.View; source?: vscode.Uri }>();
@@ -72,6 +80,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Api> {
     vscode.commands.registerCommand("zig-analyzer.showSyntaxTree", () => withEditor((doc) => showView("syntaxTree", "syntax-tree", doc))),
     vscode.commands.registerCommand("zig-analyzer.showModuleGraph", () => showView("moduleGraph", "module-graph")),
     vscode.commands.registerCommand("zig-analyzer.showPackages", () => showView("packages", "packages")),
+    vscode.commands.registerCommand("zig-analyzer.copyHealthReport", copyHealthReport),
     vscode.commands.registerCommand("zig-analyzer.showOutput", () => output.show(true)),
     vscode.workspace.onDidChangeConfiguration(async (e) => {
       if (!e.affectsConfiguration(`${section}.server`)) return;
@@ -161,7 +170,24 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
     },
   };
   const c = new Client(section, "zig-analyzer", serverOptions, clientOptions);
-  c.onDidChangeState((e) => updateStatus(e.newState));
+  // Opt in to `zig-analyzer/healthChanged`, which says that the health changed
+  c.registerFeature({
+    fillClientCapabilities(capabilities) {
+      capabilities.experimental = { ...(capabilities.experimental as object | undefined), "zig-analyzer/healthChanged": true };
+    },
+    initialize() {},
+    getState: () => ({ kind: "static" }),
+    clear() {},
+  });
+  c.onNotification("zig-analyzer/healthChanged", () => {
+    if (client === c) void refreshHealth(c);
+  });
+  c.onDidChangeState((e) => {
+    if (e.newState !== State.Running) lastHealth = undefined;
+    updateStatus(e.newState);
+  });
+  lastHealth = undefined;
+  healthSupported = true;
   client = c;
   clientCommand = command;
   updateStatus(State.Starting);
@@ -170,6 +196,7 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
     await c.start();
     // The tooltip names the version from the initialize result
     if (client === c) updateStatus(c.state);
+    void refreshHealth(c);
     void checkForUpdate(context);
   } catch (err) {
     updateStatus(State.Stopped);
@@ -337,39 +364,81 @@ async function installServer(context: vscode.ExtensionContext, options: installe
 }
 
 function updateStatus(state: State): void {
-  switch (state) {
-    case State.Starting:
-      statusItem.text = "$(sync~spin) zig-analyzer";
-      statusItem.tooltip = "zig-analyzer is starting";
-      statusItem.backgroundColor = undefined;
-      break;
-    case State.Running:
-      statusItem.text = "$(check) zig-analyzer";
-      statusItem.tooltip = `zig-analyzer ${client?.initializeResult?.serverInfo?.version ?? "(unknown version)"} is running`;
-      statusItem.backgroundColor = undefined;
-      break;
-    case State.Stopped:
-      statusItem.text = "$(error) zig-analyzer";
-      statusItem.tooltip = "zig-analyzer is not running";
-      statusItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
-      break;
-  }
+  const clientState = state === State.Running ? "running" : state === State.Starting ? "starting" : "stopped";
+  const bar = healthState.barState(clientState, lastHealth, client?.initializeResult?.serverInfo?.version, viewFormat.path);
+  statusItem.text = bar.text;
+  statusItem.tooltip = bar.tooltip;
+  statusItem.backgroundColor = bar.background && new vscode.ThemeColor(`statusBarItem.${bar.background}Background`);
   statusItem.show();
 }
 
+/**
+ * Asks `c` for its health; undefined when it does not answer. A server that does not know the
+ * request is not asked again.
+ */
+async function fetchHealth(c: LanguageClient): Promise<healthState.HealthResult | undefined> {
+  if (!healthSupported || c.state !== State.Running) return undefined;
+  try {
+    return (await c.sendRequest("zig-analyzer/health")) as healthState.HealthResult;
+  } catch (err) {
+    if (healthState.isMethodNotFound(err)) {
+      if (client === c) healthSupported = false;
+    } else {
+      output.appendLine(`health request failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return undefined;
+  }
+}
+
+/** Updates the status bar from the server's health; requests that arrive meanwhile share one more */
+async function refreshHealth(c: LanguageClient): Promise<void> {
+  if (healthBusy) {
+    healthStale = true;
+    return;
+  }
+  healthBusy = true;
+  try {
+    do {
+      healthStale = false;
+      const result = await fetchHealth(c);
+      if (client !== c) return;
+      lastHealth = result;
+      updateStatus(c.state);
+    } while (healthStale);
+  } finally {
+    healthBusy = false;
+  }
+}
+
+async function copyHealthReport(): Promise<void> {
+  const c = runningClient();
+  if (!c) return;
+  const result = await fetchHealth(c);
+  if (!result) {
+    void vscode.window.showWarningMessage("zig-analyzer: this server does not report its health. Update the server to copy a health report.");
+    return;
+  }
+  await vscode.env.clipboard.writeText(result.report);
+  void vscode.window.showInformationMessage("zig-analyzer: the health report is copied to the clipboard.");
+}
+
 async function showMenu(): Promise<void> {
-  const items: (vscode.QuickPickItem & { command: string })[] = [
+  if (client?.state === State.Running) await refreshHealth(client);
+  const summary = healthState.menuSummary(lastHealth);
+  const items: (vscode.QuickPickItem & { command?: string })[] = [
+    ...(summary ? [{ ...summary, command: "zig-analyzer.showStatus" }, { label: "", kind: vscode.QuickPickItemKind.Separator }] : []),
     { label: "$(debug-restart) Restart Server", command: "zig-analyzer.restartServer" },
     { label: "$(cloud-download) Install Server", detail: "Download a release from releases.zig-analyzer.dev", command: "zig-analyzer.installServer" },
     { label: "$(refresh) Reload Workspace", detail: "Rerun build.zig", command: "zig-analyzer.reloadWorkspace" },
     { label: "$(info) Show Server Status", command: "zig-analyzer.showStatus" },
+    { label: "$(clippy) Copy Health Report", command: "zig-analyzer.copyHealthReport" },
     { label: "$(file) Show File Status", command: "zig-analyzer.showFileStatus" },
     { label: "$(list-tree) Show Syntax Tree", command: "zig-analyzer.showSyntaxTree" },
     { label: "$(type-hierarchy) Show Module Graph", command: "zig-analyzer.showModuleGraph" },
     { label: "$(output) Show Output", command: "zig-analyzer.showOutput" },
   ];
   const picked = await vscode.window.showQuickPick(items, { placeHolder: "zig-analyzer" });
-  if (picked) await vscode.commands.executeCommand(picked.command);
+  if (picked?.command) await vscode.commands.executeCommand(picked.command);
 }
 
 function runningClient(): LanguageClient | undefined {
@@ -496,10 +565,17 @@ async function showView(kind: views.Kind, name: string, source?: vscode.Uri): Pr
   if (!c) return;
   const result = await c.sendRequest(`zig-analyzer/${kind}`, source ? { textDocument: { uri: source.toString() } } : undefined);
   const uri = vscode.Uri.from({ scheme: viewScheme, path: "/" + name });
-  const view: views.View =
+  let view: views.View =
     result === null
       ? { lines: ["No result: the file is not known to zig-analyzer."], styles: [], targets: new Map() }
       : views.render(kind, result, viewFormat);
+  if (kind === "status") {
+    // The health summary comes first, then the performance data
+    const health = await fetchHealth(c);
+    if (health) {
+      view = views.join(views.render("health", health, viewFormat), views.heading("Performance"), view);
+    }
+  }
   openViews.set(uri.toString(), { view, source: kind === "syntaxTree" ? source : undefined });
   viewChanged.fire(uri);
   const doc = await vscode.workspace.openTextDocument(uri);

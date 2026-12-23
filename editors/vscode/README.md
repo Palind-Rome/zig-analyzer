@@ -79,13 +79,23 @@ Settings of the extension itself:
 
 ## Commands
 
-Click the `zig-analyzer` status bar item, or run from the command palette:
+The `zig-analyzer` status bar item shows the server's health: a spinner while projects load, a
+check when healthy, and a warning or error icon (with a colored background) when `zig` is missing
+or unsupported, a project fails to configure, or settings are invalid. Its tooltip lists the summary,
+the `zig` version, and the project states, and updates as the server reports changes. A server
+without the `zig-analyzer/health` request shows a check while it runs.
+
+Click the item to open a menu that starts with the health summary, or run from the command palette:
 
 - **zig-analyzer: Restart Server**
 - **zig-analyzer: Install Server**: download a release of the server (see above).
 - **zig-analyzer: Reload Workspace**: rerun `build.zig` and reload the projects.
 - **zig-analyzer: Run**, **zig-analyzer: Debug**: see above.
-- **zig-analyzer: Show Server Status**, **Show File Status**, **Show Syntax Tree**,
+- **zig-analyzer: Copy Health Report**: copy a plain-text report (server and zig versions, project
+  states, current problems, recent warnings; the home directory is written as `~`) to paste into an
+  issue. Nothing is copied until you run it.
+- **zig-analyzer: Show Server Status** (the health summary first, then performance data),
+  **Show File Status**, **Show Syntax Tree**,
   **Show Module Graph**, **Show Packages**: what the server knows, for reporting problems. In a view, Go to
   Definition (Ctrl/Cmd-click) follows a line: it opens a file, goes to the module an import refers
   to, or goes to a node or token of the syntax tree in the source file. The cursor's line in the
