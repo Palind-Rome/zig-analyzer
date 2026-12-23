@@ -36,6 +36,7 @@
     },
     {
       "beforeText": "^\\s*//.*$",
+      "afterText": "\\S",
       "action": { "indent": "none", "appendText": "// " }
     },
     {
