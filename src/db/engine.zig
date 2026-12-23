@@ -896,6 +896,7 @@ pub fn Engine(comptime Env: type, comptime queries: []const type) type {
         /// the revision and marks all durability levels as changed, so all remaining memos are
         /// re-verified. May only be called in a write transaction.
         pub fn resetQueries(db: *Db, comptime reset: []const type) void {
+            @setEvalBranchQuota(2000);
             assert(db.writing);
             db.collectGarbage();
             const cleared = comptime blk: {

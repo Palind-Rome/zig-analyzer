@@ -25,13 +25,23 @@ const max_depth = 256;
 /// reported by ZonGen (such as duplicate field names); without a result type the compiler reports
 /// errors for `inf` and `nan`, so values containing them are unknown too.
 pub fn lower(gpa: Allocator, ip: *InternPool, file: FileId, text: []const u8) Allocator.Error!TypedValue {
+    return lowerMode(gpa, ip, file, text, false);
+}
+
+/// Shape of the ZON text for validation against a result type. Unlike `lower`, this keeps
+/// infinity and NaN as floats: they are invalid without a result type, but valid for float types.
+pub fn lowerShape(gpa: Allocator, ip: *InternPool, file: FileId, text: []const u8) Allocator.Error!TypedValue {
+    return lowerMode(gpa, ip, file, text, true);
+}
+
+fn lowerMode(gpa: Allocator, ip: *InternPool, file: FileId, text: []const u8, special_floats: bool) Allocator.Error!TypedValue {
     const source = try gpa.dupeSentinel(u8, text, 0);
     defer gpa.free(source);
     const zoir = try generate(gpa, source) orelse return .unknown;
     defer zoir.deinit(gpa);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var l: Lowering = .{ .ip = ip, .zoir = &zoir, .arena = arena.allocator(), .file = file };
+    var l: Lowering = .{ .ip = ip, .zoir = &zoir, .arena = arena.allocator(), .file = file, .special_floats = special_floats };
     return l.node(.root, 0);
 }
 
@@ -73,6 +83,8 @@ const Lowering = struct {
     file: FileId,
     /// The field or element index at each level down to the node being lowered
     path: std.ArrayList(u32) = .empty,
+    /// Keep infinity and NaN for typed-ZON shape validation
+    special_floats: bool = false,
 
     fn node(l: *Lowering, n: Zoir.Node.Index, depth: u32) Allocator.Error!TypedValue {
         const ip = l.ip;
@@ -80,7 +92,16 @@ const Lowering = struct {
             .true => return .{ .ty = .bool_type, .val = .true_value },
             .false => return .{ .ty = .bool_type, .val = .false_value },
             .null => return .{ .ty = .null_type, .val = .null_value },
-            .pos_inf, .neg_inf, .nan => return .unknown,
+            .pos_inf, .neg_inf, .nan => {
+                if (!l.special_floats) return .unknown;
+                const x: f128 = switch (n.get(l.zoir)) {
+                    .pos_inf => std.math.inf(f128),
+                    .neg_inf => -std.math.inf(f128),
+                    .nan => std.math.nan(f128),
+                    else => unreachable,
+                };
+                return .{ .ty = .comptime_float_type, .val = (try value.floatValue(ip, .comptime_float_type, x)) orelse return .unknown };
+            },
             .int_literal => |int| switch (int) {
                 .small => |x| return l.comptimeInt(x),
                 .big => |b| return if (b.toInt(i128)) |x| l.comptimeInt(x) else |_| .{ .ty = .comptime_int_type, .val = try value.internInt(ip, l.arena, .comptime_int_type, .{ .limbs = b.limbs, .positive = b.positive }) },
@@ -155,6 +176,19 @@ test "ZON text lowers to the value without a result type" {
     try testing.expectEqual(Index.true_value, s.values[3]);
     try testing.expectEqual(Index.null_value, s.values[4]);
     try testing.expectEqualStrings("fast", ip.key(s.values[5]).enum_literal);
+}
+
+test "typed ZON shape keeps infinity and NaN as floats" {
+    var ip: InternPool = try .init(testing.allocator, testing.io);
+    defer ip.deinit();
+    const tv = try lowerShape(testing.allocator, &ip, test_file, ".{ .a = inf, .b = -inf, .c = nan }");
+    try testing.expect(tv.val != null);
+    const s = ip.key(tv.ty).anon_struct_type;
+    try testing.expectEqual(3, s.names.len);
+    for (s.types) |t| try testing.expectEqual(Index.comptime_float_type, t);
+    try testing.expectEqual(std.math.inf(f128), value.floatOf(&ip, s.values[0]));
+    try testing.expectEqual(-std.math.inf(f128), value.floatOf(&ip, s.values[1]));
+    try testing.expect(std.math.isNan(value.floatOf(&ip, s.values[2]).?));
 }
 
 test "ZON text the compiler rejects without a result type has no value" {

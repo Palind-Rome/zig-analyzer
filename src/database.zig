@@ -87,6 +87,7 @@ pub const Db = engine.Engine(*const Env, &.{
     sema.ErrorSetOf,
     sema.InactiveRanges,
     sema.ZonValue,
+    sema.ZonShape,
     sema.ZonImports,
     sema.ZonResultType,
     FileIndex.Query,

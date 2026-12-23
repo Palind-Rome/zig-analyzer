@@ -14562,6 +14562,41 @@ test "tuple type identity includes comptime field defaults" {
     });
 }
 
+test "@import of a typed zon file evaluates infinity and NaN for float types" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try w.add("/p/inf.zon", "inf");
+    _ = try w.add("/p/neg_inf.zon", "-inf");
+    _ = try w.add("/p/nan.zon", "nan");
+    _ = try w.add("/p/float_cfg.zon", ".{ .x = inf, .y = nan }");
+    const src =
+        \\const inf32: f32 = @import("inf.zon");
+        \\const neg_inf64: f64 = @import("neg_inf.zon");
+        \\const nan16: f16 = @import("nan.zon");
+        \\const Cfg = struct { x: f32, y: f64 };
+        \\const cfg: Cfg = @import("float_cfg.zon");
+        \\const x_value = cfg.x;
+        \\const y_value = cfg.y;
+        \\const bad_int: u8 = @import("inf.zon");
+    ;
+    const f = try w.add("/p/main.zig", src);
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "inf32", "f32 = inf" },
+        .{ "neg_inf64", "f64 = -inf" },
+        .{ "nan16", "f16 = nan" },
+        .{ "x_value", "f32 = inf" },
+        .{ "y_value", "f64 = nan" },
+        .{ "bad_int", "u8" },
+    };
+    for (cases) |c| {
+        testing.expectEqualStrings(c[1], try typeAt(&w, f.file, src, c[0], 0)) catch |err| {
+            std.debug.print("type of `{s}`\n", .{c[0]});
+            return err;
+        };
+    }
+}
+
 test "@import of a typed zon file has no value for invalid initializers" {
     var w: World = undefined;
     try w.init();

@@ -570,6 +570,24 @@ pub const ZonValue = struct {
     }
 };
 
+/// Lossless shape of a `.zon` file for typed-ZON validation (see `zon.lowerShape`)
+pub const ZonShape = struct {
+    pub const kind: engine.Kind = .derived;
+    pub const Key = FileId;
+    pub const Value = TypedValue;
+
+    pub fn compute(ctx: *Db.Ctx, file: Key) engine.Error!Value {
+        if (ctx.stackExhausted()) {
+            ctx.exhausted();
+            return .unknown;
+        }
+        const untyped = try ctx.get(ZonValue, file);
+        if (untyped.ty != .unknown) return untyped;
+        const source = try ctx.get(database.syntax.SourceText, file);
+        return zon.lowerShape(ctx.db.gpa, ctx.db.env.ip, file, source.text);
+    }
+};
+
 /// How the files that may import a `.zon` file import it: the `@import` call sites in the files of
 /// the module graph that import it directly (see `infer.Result.zon_imports`; build scripts and files
 /// outside the modules are not searched).

@@ -2016,7 +2016,7 @@ const Inferrer = struct {
             if (inf.r.isZon(target)) if (expected) |want| {
                 if (inf.dead == 0) try inf.zon_imports.append(inf.scratch, .{ .file = target, .ty = want });
                 if (want != .unknown and want != tv.ty) {
-                    if (tv.ty == .unknown or inf.dead != 0 or inf.r.ctx.incomplete()) return .{ .ty = want };
+                    if (inf.dead != 0 or inf.r.ctx.incomplete()) return .{ .ty = want };
                     if (!try eval.zonValueHasType(inf.r, target, want)) return .{ .ty = want };
                     return try eval.typedZonValue(inf.r, target, want, inf.branchQuota());
                 }

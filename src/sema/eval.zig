@@ -367,7 +367,7 @@ fn exprValueMode(r: *Resolver, file: FileId, item: u32, body: *const Body, e: Ex
 /// scalar, so checking it against the result type keeps invalid initializers from being
 /// coerced by the ordinary Zig rules the interpreter uses for valid source.
 pub fn zonValueHasType(r: *Resolver, file: FileId, want: Index) Error!bool {
-    const actual = try queries.importValue(r, file);
+    const actual = try r.ctx.get(queries.ZonShape, file);
     if (actual.ty == .unknown or actual.val == null) return false;
     var arena: std.heap.ArenaAllocator = .init(r.ctx.db.gpa);
     defer arena.deinit();
@@ -5309,7 +5309,6 @@ const Evaluator = struct {
         if (eq(u8, name, "@import")) {
             const target = try ev.r.importTarget(f.file, f.body, args) orelse return error.Abort;
             const tv = try queries.importValue(ev.r, target);
-            if (tv.ty == .unknown) return error.Abort;
             // With a result type, the compiler parses ZON according to the result type: the root
             // expression is evaluated with the result type. Invalid typed values have no value.
             if (ev.r.isZon(target)) if (want) |t| {
@@ -5320,6 +5319,7 @@ const Evaluator = struct {
                     return thaw(typed);
                 }
             };
+            if (tv.ty == .unknown) return error.Abort;
             return thaw(tv);
         }
         if (eq(u8, name, "@embedFile")) {
