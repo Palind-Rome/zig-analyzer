@@ -80,6 +80,13 @@ const Session = struct {
         const a = s.h.arena.allocator();
         const replaced = try std.mem.replaceOwned(u8, a, text, s.project.root, "<root>");
         std.mem.replaceScalar(u8, replaced, '\\', '/');
+        // An executable is `name.exe` on Windows
+        const bare = try std.mem.replaceOwned(u8, a, replaced, ".exe", "");
+        return s.cache(bare);
+    }
+
+    fn cache(s: *Session, replaced: []const u8) ![]const u8 {
+        const a = s.h.arena.allocator();
         if (std.mem.indexOf(u8, replaced, "zig-analyzer-debug/") != null and std.mem.indexOf(u8, replaced, "<root>") == null) {
             const eq = if (std.mem.indexOfScalar(u8, replaced, '=')) |i| i + 1 else 0;
             const name = std.fs.path.basename(replaced);
@@ -163,6 +170,7 @@ test "runnables: without a test-filter option, single tests of a self-contained 
         .{ .path = "src/main.zig", .text = app_main },
         .{ .path = "src/util.zig", .text = app_util },
         .{ .path = "src/uses_module.zig", .text = "const dep = @import(\"dep\");\ntest \"x\" {}\n" },
+        .{ .path = "src/sub/up.zig", .text = "const util = @import(\"../util.zig\");\ntest \"y\" {}\n" },
     }, &.{});
     defer s.finish();
     const u = try s.open("src/main.zig", app_main);
@@ -171,11 +179,15 @@ test "runnables: without a test-filter option, single tests of a self-contained 
         \\8 test zig build test: zig build test (in <root>)
         \\8 test test "adds \"two\"": zig test <root>/src/main.zig --test-filter test.adds "two" (in <root>) [debug: zig test <root>/src/main.zig --test-filter test.adds "two" --test-no-exec -femit-bin=<cache>/test-main (in <root>) -> <cache>/test-main]
         \\12 test test main: zig test <root>/src/main.zig --test-filter decltest.main (in <root>) [debug: zig test <root>/src/main.zig --test-filter decltest.main --test-no-exec -femit-bin=<cache>/test-main (in <root>) -> <cache>/test-main]
+        \\14 test zig test main.zig: zig test <root>/src/main.zig (in <root>) [debug: zig test <root>/src/main.zig --test-no-exec -femit-bin=<cache>/test-main (in <root>) -> <cache>/test-main]
         \\
     , try s.runnables(u));
     // A file that needs a module from build.zig cannot run on its own
     const other = try s.open("src/uses_module.zig", "const dep = @import(\"dep\");\ntest \"x\" {}\n");
     try testing.expectEqualStrings("", try s.runnables(other));
+    // Nor a file that imports one outside its own directory: that is outside the module root of `zig test`
+    const up = try s.open("src/sub/up.zig", "const util = @import(\"../util.zig\");\ntest \"y\" {}\n");
+    try testing.expectEqualStrings("", try s.runnables(up));
 }
 
 test "runnables: a file outside any project runs with zig run and zig test" {
@@ -194,6 +206,17 @@ test "runnables: a file outside any project runs with zig run and zig test" {
         \\2 test test "one": zig test <root>/script.zig --test-filter test.one (in <root>) [debug: zig test <root>/script.zig --test-filter test.one --test-no-exec -femit-bin=<cache>/test-script (in <root>) -> <cache>/test-script]
         \\
     , try s.runnables(u));
+}
+
+test "runnables: a test declared before main comes first" {
+    var s: Session = undefined;
+    const text = "test \"one\" {}\npub fn main() void {}\n";
+    _ = try s.start(&.{.{ .path = "script.zig", .text = text }}, &.{});
+    defer s.finish();
+    const u = try s.open("script.zig", text);
+    const out = try s.runnables(u);
+    try testing.expect(std.mem.startsWith(u8, out, "0 test "));
+    try testing.expect(std.mem.indexOf(u8, out, "\n1 run ") != null);
 }
 
 test "runnables: code lenses are offered only to a client that runs their commands" {

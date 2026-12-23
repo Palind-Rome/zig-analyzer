@@ -26,6 +26,9 @@ the file in the order of their declarations:
 - `kind` is `run` or `test`. `range` covers the declaration, without its doc comments.
 - `command` runs it. `program` is the zig of the project (`zig.path` or the zig in `PATH`), and
   the arguments include the project's `build.args`.
+  `env`, when present, lists `{ "name", "value" }` variables to set on top of the client's own
+  environment: `ZIG_LIB_DIR` and `ZIG_GLOBAL_CACHE_DIR` when `zig.lib_path` / `zig.global_cache_path`
+  are configured. It applies to `debug.build` too.
 - `debug`, when present, builds an executable to start in a debugger: run `build`, then debug
   `program` in `build.cwd`. The client creates the directory of `program` first, since
   `-femit-bin` does not create it. `debug` is absent when no executable can be built for it.

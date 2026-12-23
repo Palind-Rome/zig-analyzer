@@ -41,7 +41,30 @@ pub const Command = struct {
     program: []const u8,
     args: []const []const u8,
     cwd: []const u8,
+    /// Environment variables to set on top of the client's own: the zig environment the server
+    /// applies (`ZIG_LIB_DIR` and `ZIG_GLOBAL_CACHE_DIR` of `zig.lib_path` / `zig.global_cache_path`)
+    env: []const EnvVar = &.{},
 };
+
+pub const EnvVar = struct { name: []const u8, value: []const u8 };
+
+/// The variables a configured lib directory or global cache directory put in the environment zig
+/// runs in
+fn envVars(arena: Allocator, env: ?*const za.project.ZigEnv) Allocator.Error![]const EnvVar {
+    const map = (env orelse return &.{}).childEnviron() orelse return &.{};
+    var out: std.ArrayList(EnvVar) = .empty;
+    for ([_][]const u8{ "ZIG_LIB_DIR", "ZIG_GLOBAL_CACHE_DIR" }) |name| {
+        if (map.get(name)) |value| try out.append(arena, .{ .name = name, .value = try arena.dupe(u8, value) });
+    }
+    return out.items;
+}
+
+/// `args` without a `-Dtest-filter=` option
+fn withoutTestFilter(arena: Allocator, args: []const []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (args) |a| if (!std.mem.startsWith(u8, a, "-Dtest-filter=")) try out.append(arena, a);
+    return out.items;
+}
 
 pub const Runnable = struct {
     /// What it runs, for the user: `zig build run`, `test "adds"`
@@ -118,7 +141,10 @@ fn declStart(node: ast.SyntaxNode) u32 {
 /// Whether `zig test` / `zig run` on the file compiles the same code as the build: the file and
 /// the files it imports by relative path import nothing but `std`, `builtin`, `root`, and relative
 /// paths
-fn standalone(server: *Server, ctx: *Db.Ctx, arena: Allocator, file: FileId) !bool {
+fn standalone(server: *Server, ctx: *Db.Ctx, arena: Allocator, file: FileId, path_imports: *std.ArrayList([]const u8)) !bool {
+    // `zig run` / `zig test` on the file make its directory the module root: an import outside it
+    // is rejected by the compiler
+    const root_dir = std.fs.path.dirname(server.vfs.path(file)) orelse return false;
     var seen: std.AutoHashMapUnmanaged(FileId, void) = .empty;
     var stack: std.ArrayList(FileId) = .empty;
     try stack.append(arena, file);
@@ -130,12 +156,30 @@ fn standalone(server: *Server, ctx: *Db.Ctx, arena: Allocator, file: FileId) !bo
         for ((try ctx.get(FileIndex.ImportStrings, f)).imports) |imp| {
             if (std.mem.eql(u8, imp, "std") or std.mem.eql(u8, imp, "builtin") or std.mem.eql(u8, imp, "root")) continue;
             if (!std.mem.endsWith(u8, imp, ".zig") and !std.mem.endsWith(u8, imp, ".zon")) return false;
-            const target = try server.vfs.intern(try za.base.Vfs.resolve(.native, arena, dir, imp) orelse return false);
+            const resolved = try za.base.Vfs.resolve(.native, arena, dir, imp) orelse return false;
+            if (!isInside(root_dir, resolved)) return false;
+            if (std.mem.endsWith(u8, imp, ".zig")) try path_imports.append(arena, imp);
+            const target = try server.vfs.intern(resolved);
             if ((try seen.getOrPut(arena, target)).found_existing) continue;
             try stack.append(arena, target);
         }
     }
     return true;
+}
+
+/// Whether `path` is below directory `dir`, by path components
+fn isInside(dir: []const u8, path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, dir)) return false;
+    if (path.len == dir.len) return false;
+    if (std.fs.path.isSep(dir[dir.len - 1])) return true;
+    return std.fs.path.isSep(path[dir.len]);
+}
+
+/// Whether a module of the project is imported under one of `names`: an import of that name in a
+/// file run on its own is then not the file the name looks like
+fn namesModule(model: *const ProjectModel, names: []const []const u8) bool {
+    for (model.modules) |m| for (m.imports) |imp| for (names) |n| if (std.mem.eql(u8, imp.name, n)) return true;
+    return false;
 }
 
 /// Collects the runnables, dropping one that repeats a command (instances of a restarting
@@ -177,7 +221,8 @@ pub fn compute(server: *Server, ctx: *Db.Ctx, arena: Allocator, file: FileId) ![
     if (found.len == 0) return &.{};
     var c: Collector = .{ .arena = arena, .lines = try Server.fileLines(ctx, arena, file), .enc = server.encoding };
     const path = server.vfs.path(file);
-    const is_standalone = try standalone(server, ctx, arena, file);
+    var path_imports: std.ArrayList([]const u8) = .empty;
+    const is_standalone = try standalone(server, ctx, arena, file, &path_imports);
 
     var in_project = false;
     const list = try project_set.workspaceList(server, arena);
@@ -185,21 +230,31 @@ pub fn compute(server: *Server, ctx: *Db.Ctx, arena: Allocator, file: FileId) ![
     for (list) |ws| {
         if (!ws.contains(file)) continue;
         in_project = true;
-        try projectRunnables(server, ws, arena, file, path, found, is_standalone, &c);
+        try projectRunnables(server, ws, arena, file, path, found, is_standalone, path_imports.items, &c);
     }
     if (!in_project and is_standalone) try fileRunnables(server, arena, path, std.fs.path.dirname(path) orelse ".", found, true, true, &c);
+    // In the order of the declarations; the sort is stable, so the runnables of a declaration stay
+    // in the order they were added
+    std.sort.block(Runnable, c.list.items, {}, struct {
+        fn lessThan(_: void, a: Runnable, b: Runnable) bool {
+            if (a.range.start.line != b.range.start.line) return a.range.start.line < b.range.start.line;
+            return a.range.start.character < b.range.start.character;
+        }
+    }.lessThan);
     return c.list.items;
 }
 
 /// The runnables of the file in project `ws`. The strings of the model and the configuration are
 /// copied into `arena`: they may be freed once `ws.mutex` is released
-fn projectRunnables(server: *Server, ws: *Workspace, arena: Allocator, file: FileId, path: []const u8, found: []const Entry, is_standalone: bool, c: *Collector) !void {
+fn projectRunnables(server: *Server, ws: *Workspace, arena: Allocator, file: FileId, path: []const u8, found: []const Entry, standalone_file: bool, path_imports: []const []const u8, c: *Collector) !void {
     ws.mutex.lockUncancelable(server.io);
     defer ws.mutex.unlock(server.io);
     const model = &(ws.model orelse return);
     const zig = try arena.dupe(u8, ws.env.zig_exe);
     const root = try arena.dupe(u8, ws.root);
     const build_args = try dupeAll(arena, ws.config.build_args);
+    const env = try envVars(arena, ws.env);
+    const is_standalone = standalone_file and !namesModule(model, path_imports);
 
     // The modules the file belongs to, in any compile step
     var modules: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -225,7 +280,7 @@ fn projectRunnables(server: *Server, ws: *Workspace, arena: Allocator, file: Fil
         switch (comp.kind) {
             .exe => if (model.modules[comp.root_module].root_file) |rf| if (server.vfs.samePath(rf, path)) {
                 has_main_root = true;
-                for (found) |e| if (e.kind == .run) try mainRunnables(model, arena, zig, root, build_args, tops.items, @intCast(ci), e, c);
+                for (found) |e| if (e.kind == .run) try mainRunnables(model, arena, zig, root, build_args, tops.items, @intCast(ci), e, env, c);
             },
             .@"test" => if (modules.contains(comp.root_module)) {
                 for (tops.items) |t| if (runsArtifactOf(model, t, @intCast(ci))) {
@@ -243,10 +298,11 @@ fn projectRunnables(server: *Server, ws: *Workspace, arena: Allocator, file: Fil
     } else false;
     if (firstTest(found)) |first| for (test_steps.items) |name| {
         const args = try concat(arena, &.{ &.{ "build", name }, build_args });
-        try c.add(try std.fmt.allocPrint(arena, "zig build {s}", .{name}), .@"test", first, .{ .program = zig, .args = args, .cwd = root }, null);
+        try c.add(try std.fmt.allocPrint(arena, "zig build {s}", .{name}), .@"test", first, .{ .program = zig, .args = args, .cwd = root, .env = env }, null);
         if (has_filter_option) for (found) |e| if (e.filter) |filter| {
-            const filtered = try concat(arena, &.{ args, &.{try std.fmt.allocPrint(arena, "-Dtest-filter={s}", .{filter})} });
-            try c.add(try std.fmt.allocPrint(arena, "test {s} ({s})", .{ e.name.?, name }), .@"test", e, .{ .program = zig, .args = filtered, .cwd = root }, null);
+            // The filter of the test replaces one configured in `build.args`: a repeated option is a list
+            const filtered = try concat(arena, &.{ &.{ "build", name }, try withoutTestFilter(arena, build_args), &.{try std.fmt.allocPrint(arena, "-Dtest-filter={s}", .{filter})} });
+            try c.add(try std.fmt.allocPrint(arena, "test {s} ({s})", .{ e.name.?, name }), .@"test", e, .{ .program = zig, .args = filtered, .cwd = root, .env = env }, null);
         };
     };
     // A `main` that no executable has as its root, and tests that no step runs one by one, run
@@ -278,7 +334,7 @@ fn runsArtifactOf(model: *const ProjectModel, t: Top, compile: u32) bool {
 
 /// `zig build <step>` for each top-level step that runs executable `compile`; debugged through the
 /// top-level step that installs it (`install` first) into a prefix of its own in the local cache
-fn mainRunnables(model: *const ProjectModel, arena: Allocator, zig: []const u8, root: []const u8, build_args: []const []const u8, tops: []const Top, compile: u32, e: Entry, c: *Collector) !void {
+fn mainRunnables(model: *const ProjectModel, arena: Allocator, zig: []const u8, root: []const u8, build_args: []const []const u8, tops: []const Top, compile: u32, e: Entry, env: []const EnvVar, c: *Collector) !void {
     var install: ?struct { step: []const u8, bin: []const u8 } = null;
     for (tops) |t| for (model.steps, 0..) |s, i| switch (s.kind) {
         .install_artifact => |ia| if (ia.artifact == compile and t.closure.isSet(i)) if (ia.bin) |bin| {
@@ -291,12 +347,12 @@ fn mainRunnables(model: *const ProjectModel, arena: Allocator, zig: []const u8, 
         const cache = if (model.local_cache_root.len != 0) model.local_cache_root else try std.fs.path.join(arena, &.{ root, ".zig-cache" });
         const prefix = try std.fs.path.join(arena, &.{ cache, "zig-analyzer-debug" });
         debug = .{
-            .build = .{ .program = zig, .args = try concat(arena, &.{ &.{ "build", in.step }, build_args, &.{ "--prefix", prefix } }), .cwd = root },
+            .build = .{ .program = zig, .args = try concat(arena, &.{ &.{ "build", in.step }, build_args, &.{ "--prefix", prefix } }), .cwd = root, .env = env },
             .program = try std.fs.path.join(arena, &.{ prefix, in.bin }),
         };
     }
     for (tops) |t| if (runsArtifactOf(model, t, compile)) {
-        try c.add(try std.fmt.allocPrint(arena, "zig build {s}", .{t.name}), .run, e, .{ .program = zig, .args = try concat(arena, &.{ &.{ "build", t.name }, build_args }), .cwd = root }, debug);
+        try c.add(try std.fmt.allocPrint(arena, "zig build {s}", .{t.name}), .run, e, .{ .program = zig, .args = try concat(arena, &.{ &.{ "build", t.name }, build_args }), .cwd = root, .env = env }, debug);
     };
 }
 
@@ -305,21 +361,32 @@ fn mainRunnables(model: *const ProjectModel, arena: Allocator, zig: []const u8, 
 fn fileRunnables(server: *Server, arena: Allocator, path: []const u8, cwd: []const u8, found: []const Entry, mains: bool, tests: bool, c: *Collector) !void {
     const env = project_set.zigEnv(server);
     const zig = try arena.dupe(u8, if (env) |e| e.zig_exe else server.config.load(.acquire).zig_path orelse "zig");
+    const vars = try envVars(arena, env);
     const base = std.fs.path.stem(path);
+    var unnamed_done = false;
     for (found) |e| switch (e.kind) {
         .run => if (mains) {
             const program = try debugBinary(arena, env, path, base);
-            try c.add(try std.fmt.allocPrint(arena, "zig run {s}", .{std.fs.path.basename(path)}), .run, e, .{ .program = zig, .args = try concat(arena, &.{&.{ "run", path }}), .cwd = cwd }, if (program) |p| .{
-                .build = .{ .program = zig, .args = try concat(arena, &.{&.{ "build-exe", path, try std.fmt.allocPrint(arena, "-femit-bin={s}", .{p}) }}), .cwd = cwd },
+            try c.add(try std.fmt.allocPrint(arena, "zig run {s}", .{std.fs.path.basename(path)}), .run, e, .{ .program = zig, .args = try concat(arena, &.{&.{ "run", path }}), .cwd = cwd, .env = vars }, if (program) |p| .{
+                .build = .{ .program = zig, .args = try concat(arena, &.{&.{ "build-exe", path, try std.fmt.allocPrint(arena, "-femit-bin={s}", .{p}) }}), .cwd = cwd, .env = vars },
                 .program = p,
             } else null);
         },
-        .@"test" => if (tests) if (e.filter) |filter| {
+        .@"test" => if (tests) {
             const program = try debugBinary(arena, env, path, try std.fmt.allocPrint(arena, "test-{s}", .{base}));
-            try c.add(try std.fmt.allocPrint(arena, "test {s}", .{e.name.?}), .@"test", e, .{ .program = zig, .args = try concat(arena, &.{&.{ "test", path, "--test-filter", filter }}), .cwd = cwd }, if (program) |p| .{
-                .build = .{ .program = zig, .args = try concat(arena, &.{&.{ "test", path, "--test-filter", filter, "--test-no-exec", try std.fmt.allocPrint(arena, "-femit-bin={s}", .{p}) }}), .cwd = cwd },
-                .program = p,
-            } else null);
+            if (e.filter) |filter| {
+                try c.add(try std.fmt.allocPrint(arena, "test {s}", .{e.name.?}), .@"test", e, .{ .program = zig, .args = try concat(arena, &.{&.{ "test", path, "--test-filter", filter }}), .cwd = cwd, .env = vars }, if (program) |p| .{
+                    .build = .{ .program = zig, .args = try concat(arena, &.{&.{ "test", path, "--test-filter", filter, "--test-no-exec", try std.fmt.allocPrint(arena, "-femit-bin={s}", .{p}) }}), .cwd = cwd, .env = vars },
+                    .program = p,
+                } else null);
+            } else if (e.name == null and !unnamed_done) {
+                // A test without a name cannot be selected: the first one runs the tests of the file
+                unnamed_done = true;
+                try c.add(try std.fmt.allocPrint(arena, "zig test {s}", .{std.fs.path.basename(path)}), .@"test", e, .{ .program = zig, .args = try concat(arena, &.{&.{ "test", path }}), .cwd = cwd, .env = vars }, if (program) |p| .{
+                    .build = .{ .program = zig, .args = try concat(arena, &.{&.{ "test", path, "--test-no-exec", try std.fmt.allocPrint(arena, "-femit-bin={s}", .{p}) }}), .cwd = cwd, .env = vars },
+                    .program = p,
+                } else null);
+            }
         },
     };
 }

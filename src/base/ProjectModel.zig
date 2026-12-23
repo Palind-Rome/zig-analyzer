@@ -314,6 +314,8 @@ pub fn appendExports(m: *ProjectModel, gpa: Allocator, exports: *const ProjectMo
                 .name = try a.dupe(u8, s.name),
                 .kind = .{ .compile = .{
                     .root_module = base + c.root_module,
+                    .kind = c.kind,
+                    .name = try a.dupe(u8, c.name),
                     .std_root = if (c.std_root) |p| try a.dupe(u8, p) else null,
                     .root = switch (c.root) {
                         .module => .module,
