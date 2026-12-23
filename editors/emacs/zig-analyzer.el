@@ -314,6 +314,7 @@ SETTINGS is a plist as in `zig-analyzer-settings'."
 (defun zig-analyzer--lsp-unregister ()
   "Remove the lsp-mode client and settings registered by this package."
   (zig-analyzer--lsp-unregister-settings)
+  (remove-hook 'lsp-after-initialize-hook #'zig-analyzer--schedule-lsp-update-check)
   (when (and (boundp 'lsp-clients) (hash-table-p lsp-clients))
     (dolist (id zig-analyzer--lsp-server-ids)
       (remhash id lsp-clients))))
@@ -349,6 +350,7 @@ SETTINGS is a plist as in `zig-analyzer-settings'."
   "Register zig-analyzer with lsp-mode."
   (zig-analyzer--lsp-register-settings)
   (lsp-register-client (zig-analyzer--lsp-client))
+  (add-hook 'lsp-after-initialize-hook #'zig-analyzer--schedule-lsp-update-check)
   (add-to-list 'project-find-functions #'zig-analyzer--project))
 
 (defun zig-analyzer--hook-present-p (hook function)
@@ -1201,7 +1203,9 @@ row, both lists, and INDENT starts each line."
 
 (defun zig-analyzer--byte-position (offset)
   "Return the position of the 0-based byte OFFSET in the current buffer."
-  (or (byte-to-position (1+ offset)) (point-max)))
+  (save-restriction
+    (widen)
+    (or (byte-to-position (1+ offset)) (point-max))))
 
 (defun zig-analyzer--view-clear-range ()
   "Remove the range highlight of this view from its source buffer."
@@ -1227,7 +1231,13 @@ row, both lists, and INDENT starts each line."
   (interactive)
   (let ((target (get-text-property (point) 'zig-analyzer-target)))
     (pcase target
-      (`(:file ,file) (find-file-other-window file))
+      (`(:file ,file)
+       ;; The server reports paths on its own host: reopen them there.
+       (let ((remote (file-remote-p default-directory)))
+         (find-file-other-window
+          (if (and remote (not (file-remote-p file)))
+              (concat remote file)
+            file))))
       (`(:module ,module)
        (if-let* ((position (alist-get module zig-analyzer--view-modules)))
            (goto-char position)
@@ -1239,6 +1249,8 @@ row, both lists, and INDENT starts each line."
            (let ((position (with-current-buffer source
                              (zig-analyzer--byte-position start))))
              (pop-to-buffer source)
+             (when (or (< position (point-min)) (> position (point-max)))
+               (widen))
              (goto-char position)))))
       (_ (message "zig-analyzer: nothing to follow on this line")))))
 
@@ -1489,8 +1501,12 @@ CALLBACK gets nil when the download fails."
        (funcall callback nil)))))
 
 (defun zig-analyzer--server-version (server)
-  "Return the version SERVER reports in its initialize result, or nil."
-  (let ((version (plist-get (eglot--server-info server) :version)))
+  "Return the version SERVER reports in its initialize result, or nil.
+SERVER is an Eglot server or an lsp-mode target, `(lsp . WORKSPACE)'."
+  (let ((version (if (zig-analyzer--lsp-workspace-p server)
+                     (and (fboundp 'lsp-workspace-server-version)
+                          (lsp-workspace-server-version (cdr server)))
+                   (plist-get (eglot--server-info server) :version))))
     (and (zig-analyzer--nonempty-p version) version)))
 
 (defun zig-analyzer--installed-version ()
@@ -1562,6 +1578,18 @@ For `eglot-connect-hook'; other servers are ignored."
                       (when (jsonrpc-running-p server)
                         (zig-analyzer--check-updates :server server))))))
 
+(defun zig-analyzer--schedule-lsp-update-check ()
+  "Check for updates a few seconds after the first lsp-mode zig-analyzer connects.
+For `lsp-after-initialize-hook'; other servers are ignored."
+  (when-let* ((workspace (and (not zig-analyzer--update-scheduled)
+                              (zig-analyzer--lsp-workspace))))
+    (setq zig-analyzer--update-scheduled t)
+    (run-with-timer 5 nil
+                    (lambda ()
+                      (when (memq workspace (lsp--session-workspaces (lsp-session)))
+                        (zig-analyzer--check-updates
+                         :server (cons 'lsp workspace)))))))
+
 ;;;###autoload
 (defun zig-analyzer-check-for-updates ()
   "Check now whether a newer zig-analyzer release exists.
@@ -1571,7 +1599,7 @@ when it was reported before, and report when the server is up to date."
   (interactive)
   (zig-analyzer--check-updates
    :force t
-   :server (ignore-errors (zig-analyzer--current-server))
+   :server (ignore-errors (zig-analyzer--client-target))
    :notify-no-version t
    :callback (lambda (tag _current status)
                (pcase status

@@ -655,3 +655,41 @@
 (provide 'zig-analyzer-test)
 
 ;;; zig-analyzer-test.el ends here
+
+(ert-deftest zig-analyzer-view-follow-widens-a-narrowed-source ()
+  (let ((source (generate-new-buffer " zig-narrowed"))
+        (view (generate-new-buffer " zig-view")))
+    (unwind-protect
+        (progn
+          (with-current-buffer source
+            (insert "aaa\nbbb\nccc\n")
+            (narrow-to-region 1 4))
+          (with-current-buffer view
+            (insert (propertize "line" 'zig-analyzer-target '(:range 8 11)))
+            (goto-char (point-min))
+            (setq zig-analyzer--view-source source)
+            (cl-letf (((symbol-function 'pop-to-buffer) #'set-buffer))
+              (zig-analyzer-view-follow))
+            (should (eq (current-buffer) source))
+            (should (= (point) 9))
+            (should (= (point-min) 1))
+            (should (= (point-max) 13))))
+      (kill-buffer source)
+      (kill-buffer view))))
+
+(ert-deftest zig-analyzer-view-follow-opens-files-on-the-remote-host ()
+  (let (opened)
+    (with-temp-buffer
+      (setq default-directory "/ssh:host:/work/app/")
+      (insert (propertize "line" 'zig-analyzer-target '(:file "/work/app/src/a.zig")))
+      (goto-char (point-min))
+      (cl-letf (((symbol-function 'find-file-other-window)
+                 (lambda (file) (setq opened file))))
+        (zig-analyzer-view-follow)))
+    (should (equal opened "/ssh:host:/work/app/src/a.zig"))))
+
+(ert-deftest zig-analyzer-server-version-of-an-lsp-workspace ()
+  (cl-letf (((symbol-function 'lsp-workspace-server-version)
+             (lambda (workspace) (and (eq workspace 'ws) "0.1.2"))))
+    (should (equal "0.1.2" (zig-analyzer--server-version '(lsp . ws))))
+    (should-not (zig-analyzer--server-version '(lsp . other)))))

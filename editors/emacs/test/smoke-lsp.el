@@ -104,13 +104,13 @@
         (let* ((main (expand-file-name "src/main.zig" dir))
                (doc `(:textDocument (:uri ,(zig-analyzer--path-to-uri main))))
                (status (zig-analyzer--request :zig-analyzer/fileStatus doc))
-               (projects (gethash "projects" status))
+               (projects (plist-get status :projects))
                (project (and (vectorp projects) (> (length projects) 0)
                              (aref projects 0))))
           (zig-analyzer-lsp-smoke--check
            (and project
-                (equal (gethash "root" project) dir)
-                (> (length (gethash "modules" status)) 0))
+                (equal (plist-get project :root) dir)
+                (> (length (plist-get status :modules)) 0))
            "the file belongs to the build.zig project"))
 
         (let* ((hints (zig-analyzer-lsp-smoke--request
@@ -170,8 +170,8 @@
         (zig-analyzer-file-status)
         (with-current-buffer "*zig-analyzer file status*"
           (zig-analyzer-lsp-smoke--check
-           (and (string-match-p "\"projects\"" (buffer-string))
-                (string-match-p (regexp-quote dir) (buffer-string)))
+           (and (string-match-p "^File  +src/main\\.zig$" (buffer-string))
+                (string-match-p "^Projects  +.*last build" (buffer-string)))
            "file status view"))
 
         (lsp-workspace-shutdown workspace)
