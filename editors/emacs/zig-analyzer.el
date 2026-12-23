@@ -460,12 +460,30 @@ In a view, that is the server or workspace whose answer it shows."
            zig-analyzer--view-server)
       (zig-analyzer--current-server)))
 
+(defun zig-analyzer--plist-data (value)
+  "Return VALUE with its hash tables as plists, as `jsonrpc' answers.
+lsp-mode answers with hash tables unless it was built to use plists."
+  (cond
+   ((hash-table-p value)
+    (let (plist)
+      (maphash (lambda (key item)
+                 (setq plist (cons (zig-analyzer--plist-data item)
+                                   (cons (if (keywordp key) key
+                                           (intern (format ":%s" key)))
+                                         plist))))
+               value)
+      (nreverse plist)))
+   ((vectorp value) (vconcat (mapcar #'zig-analyzer--plist-data value)))
+   ((consp value) (mapcar #'zig-analyzer--plist-data value))
+   (t value)))
+
 (defun zig-analyzer--request-to (target method params)
   "Send METHOD (a keyword) with PARAMS to TARGET, a server or workspace."
   (if (zig-analyzer--lsp-workspace-p target)
       (let ((lsp-response-timeout zig-analyzer-request-timeout)
             (lsp--cur-workspace (cdr target)))
-        (lsp-request (substring (symbol-name method) 1) params))
+        (zig-analyzer--plist-data
+         (lsp-request (substring (symbol-name method) 1) params)))
     (jsonrpc-request target method params
                      :timeout zig-analyzer-request-timeout)))
 
@@ -718,9 +736,15 @@ See `zig-analyzer-install-server'."
 
 (defun zig-analyzer--restart-server (server buffer)
   "Restart SERVER, with the server program of BUFFER's project."
-  (eglot-shutdown server nil 5)
-  (with-current-buffer buffer
-    (apply #'eglot--connect (eglot--guess-contact))))
+  ;; A view is not managed by the server: reconnect from a Zig buffer, and
+  ;; before shutting the server down, so a failure leaves it running.
+  (let ((source (if (memq buffer (eglot--managed-buffers server))
+                    buffer
+                  (or (car (eglot--managed-buffers server))
+                      (user-error "No Zig buffer of this server to restart from")))))
+    (eglot-shutdown server nil 5)
+    (with-current-buffer source
+      (apply #'eglot--connect (eglot--guess-contact)))))
 
 ;;;###autoload
 (defun zig-analyzer-install-server (&optional version optimize)
@@ -1247,6 +1271,27 @@ With prefix argument KILL, also kill the view buffer, like `quit-window'."
   (add-hook 'kill-buffer-hook #'zig-analyzer--view-clear-range nil t)
   (add-hook 'quit-window-hook #'zig-analyzer--view-clear-range nil t))
 
+(defun zig-analyzer--target-live-p (target)
+  "Return non-nil when TARGET, a server or lsp-mode workspace, still runs."
+  (if (zig-analyzer--lsp-workspace-p target)
+      (and (featurep 'lsp-mode)
+           (memq (cdr target) (lsp--session-workspaces (lsp-session))))
+    (jsonrpc-running-p target)))
+
+(defun zig-analyzer--live-target (target)
+  "Return TARGET, or the server that replaced it after a restart.
+The replacement is the server of a Zig buffer in the same directory."
+  (or (and (zig-analyzer--target-live-p target) target)
+      (let ((directory default-directory))
+        (cl-some (lambda (buffer)
+                   (with-current-buffer buffer
+                     (and (derived-mode-p 'zig-mode 'zig-ts-mode)
+                          buffer-file-name
+                          (file-in-directory-p buffer-file-name directory)
+                          (ignore-errors (zig-analyzer--client-target)))))
+                 (buffer-list)))
+      (user-error "The zig-analyzer server of this view is gone; reopen the view")))
+
 (defun zig-analyzer--view-open (server kind title params &optional source)
   "Request KIND from SERVER with PARAMS and render it in the view TITLE.
 SOURCE is the buffer the result describes.  Return the view buffer."
@@ -1269,7 +1314,9 @@ SOURCE is the buffer the result describes.  Return the view buffer."
               zig-analyzer--view-source source
               zig-analyzer--view-modules nil
               zig-analyzer--view-refresh
-              (lambda () (zig-analyzer--view-open server kind title params source)))
+              (lambda ()
+                (zig-analyzer--view-open
+                 (zig-analyzer--live-target server) kind title params source)))
         (zig-analyzer--render kind result)
         (goto-char (point-min))))
     buffer))
@@ -1544,11 +1591,11 @@ when it was reported before, and report when the server is up to date."
 (defun zig-analyzer-restart ()
   "Restart the zig-analyzer server of the current buffer."
   (interactive)
-  (if-let* ((workspace (zig-analyzer--lsp-workspace)))
-      (lsp-workspace-restart workspace)
-    (let ((server (zig-analyzer--current-server))
-          (buffer (current-buffer)))
-      (zig-analyzer--restart-server server buffer))))
+  (let ((target (zig-analyzer--client-target))
+        (buffer (current-buffer)))
+    (if (zig-analyzer--lsp-workspace-p target)
+        (lsp-workspace-restart (cdr target))
+      (zig-analyzer--restart-server target buffer))))
 
 ;;;###autoload
 (defun zig-analyzer-show-log ()

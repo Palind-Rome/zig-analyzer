@@ -611,6 +611,47 @@
       (zig-analyzer--schedule-update-check "zig-analyzer")
       (should (= 1 (length timers))))))
 
+(ert-deftest zig-analyzer-plist-data-converts-lsp-mode-objects ()
+  (let ((table (make-hash-table :test 'equal))
+        (inner (make-hash-table :test 'equal)))
+    (puthash "name" "a" inner)
+    (puthash "items" (vector inner) table)
+    (puthash "count" 2 table)
+    (let ((out (zig-analyzer--plist-data table)))
+      (should (= 2 (plist-get out :count)))
+      (should (equal "a" (plist-get (aref (plist-get out :items) 0) :name))))))
+
+(ert-deftest zig-analyzer-restart-reconnects-from-a-view ()
+  (let* ((source (generate-new-buffer " zig-source"))
+         (view (generate-new-buffer " zig-view"))
+         (log nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'eglot--managed-buffers) (lambda (_) (list source)))
+                  ((symbol-function 'eglot-shutdown) (lambda (&rest _) (push 'shutdown log)))
+                  ((symbol-function 'eglot--guess-contact) (lambda () (list (current-buffer))))
+                  ((symbol-function 'eglot--connect)
+                   (lambda (b) (push (cons 'connect b) log))))
+          (zig-analyzer--restart-server 'server view)
+          (should (equal (reverse log) (list 'shutdown (cons 'connect source)))))
+      (kill-buffer source)
+      (kill-buffer view))))
+
+(ert-deftest zig-analyzer-view-refresh-finds-the-restarted-server ()
+  (let ((new (list 'new)))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'jsonrpc-running-p) (lambda (s) (eq s new)))
+                ((symbol-function 'zig-analyzer--client-target) (lambda () new)))
+        (should (eq new (zig-analyzer--live-target new)))
+        (let ((buffer (generate-new-buffer " zig-live")))
+          (unwind-protect
+              (progn
+                (with-current-buffer buffer
+                  (zig-mode)
+                  (setq buffer-file-name (expand-file-name "a.zig" default-directory)))
+                (should (eq new (zig-analyzer--live-target 'dead))))
+            (with-current-buffer buffer (set-buffer-modified-p nil) (setq buffer-file-name nil))
+            (kill-buffer buffer)))))))
+
 (provide 'zig-analyzer-test)
 
 ;;; zig-analyzer-test.el ends here
