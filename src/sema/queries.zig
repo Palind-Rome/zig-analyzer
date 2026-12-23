@@ -246,6 +246,35 @@ pub const DeclType = struct {
     }
 };
 
+/// Comptime value of a container field's default value. This is a separate query because the
+/// values of a tuple's comptime fields belong to its type: evaluating one while the type is being
+/// constructed can recurse through the type.
+pub const FieldDefault = struct {
+    pub const kind: engine.Kind = .derived;
+    pub const Key = DeclKey;
+    pub const Value = TypedValue;
+
+    pub fn compute(ctx: *Db.Ctx, dk: Key) engine.Error!Value {
+        const key = dk.owner;
+        var scratch: std.heap.ArenaAllocator = .init(ctx.db.gpa);
+        defer scratch.deinit();
+        var r: Resolver = .{ .ctx = ctx, .arena = scratch.allocator() };
+        const scope = try enterContext(&r, key.file, dk.inst);
+        defer scope.leave();
+        const tree = try r.itemTree(key.file);
+        const item: u32 = tree.itemOf(key.item) orelse return .unknown;
+        if (tree.items[item].kind != .field) return .unknown;
+        const b = try ctx.get(hir.ItemBody, key);
+        if (b.value == null) return .unknown;
+        const ty = (try defType(&r, .{ .item = .{ .file = key.file, .item = item } }, null, dk.inst)).ty;
+        return eval.ownerValue(&r, key, dk.inst, if (ty == .unknown) null else ty);
+    }
+
+    pub fn cycleFallback(_: Key) Value {
+        return .unknown;
+    }
+};
+
 /// Whether `ev`, the interpreter's result for the initializer of a declaration, fills in what
 /// inference gives for it (`inferred`): its type completes the inferred type, and its value the
 /// inferred value when inference computes one
@@ -567,6 +596,24 @@ pub const ZonValue = struct {
         }
         const source = try ctx.get(database.syntax.SourceText, file);
         return zon.lower(ctx.db.gpa, ctx.db.env.ip, file, source.text);
+    }
+};
+
+/// Lossless shape of a `.zon` file for typed-ZON validation (see `zon.lowerShape`)
+pub const ZonShape = struct {
+    pub const kind: engine.Kind = .derived;
+    pub const Key = FileId;
+    pub const Value = TypedValue;
+
+    pub fn compute(ctx: *Db.Ctx, file: Key) engine.Error!Value {
+        if (ctx.stackExhausted()) {
+            ctx.exhausted();
+            return .unknown;
+        }
+        const untyped = try ctx.get(ZonValue, file);
+        if (untyped.ty != .unknown) return untyped;
+        const source = try ctx.get(database.syntax.SourceText, file);
+        return zon.lowerShape(ctx.db.gpa, ctx.db.env.ip, file, source.text);
     }
 };
 
@@ -1151,8 +1198,12 @@ fn tupleDecl(r: *Resolver, tree: *const ItemTree, ns: Namespace, inst: ?Index) r
     const values = try r.arena.alloc(Index, members.len);
     for (members, types, values) |m, *t, *v| {
         t.* = (try defType(r, .{ .item = .{ .file = ns.file, .item = m } }, null, inst)).ty;
-        // The values of comptime fields belong to the type and are not evaluated here
-        v.* = if (tree.items[m].flags.is_comptime) .unknown else .runtime;
+        // The values of comptime fields belong to the type
+        v.* = if (tree.items[m].flags.is_comptime) blk: {
+            const owner = try r.ownerKey(ns.file, m);
+            const default = try r.ctx.get(FieldDefault, .{ .owner = owner, .inst = inst });
+            break :blk if (default.ty == t.*) default.val orelse .unknown else .unknown;
+        } else .runtime;
     }
     return try r.ctx.db.env.ip.get(.{ .tuple_type = .{ .types = types, .values = InternPool.fieldValues(values) } });
 }

@@ -105,6 +105,22 @@ file opened; `:ZigAnalyzer restart` restarts it with the root of the current
 file.
 
 ==============================================================================
+HIGHLIGHTS                                         *zig_analyzer-highlights*
+
+The server marks escape sequences and the placeholders of format strings
+(`{d}` in `std.debug.print("{d}\n", .{x})`) with its own semantic token
+modifiers. With vim-lsp (`g:lsp_semantic_enabled` set), the plugin links their
+groups by default, also after a colorscheme; a colorscheme or the user can
+define them instead. yegappan/lsp highlights only token types.
+
+    Group                           Default link ~
+    `LspSemanticEscapeString`         `SpecialChar`
+    `LspSemanticPlaceholderString`    `SpecialChar`
+>vim
+    highlight link LspSemanticPlaceholderString Special
+<
+
+==============================================================================
 COMMANDS                                             *zig_analyzer-commands*
 
                                                             *:ZigAnalyzer*
