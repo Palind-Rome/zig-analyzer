@@ -222,9 +222,14 @@ export async function run(): Promise<void> {
   check(/^Revision +\d+$/m.test(statusText), "Show Server Status");
   // The server under test is built from this tree: the health summary leads the status view
   check(/^Health\n(?:.*\n)*?Projects \[\d+\]$/m.test(statusText) && statusText.indexOf("Health") < statusText.indexOf("Revision"), "Show Server Status: the health summary comes first");
-  await vscode.env.clipboard.writeText("");
-  await vscode.commands.executeCommand("zig-analyzer.copyHealthReport");
-  check((await vscode.env.clipboard.readText()).startsWith("zig-analyzer "), "Copy Health Report copies the report");
+  const savedClipboard = await vscode.env.clipboard.readText();
+  try {
+    await vscode.env.clipboard.writeText("");
+    await vscode.commands.executeCommand("zig-analyzer.copyHealthReport");
+    check((await vscode.env.clipboard.readText()).startsWith("zig-analyzer "), "Copy Health Report copies the report");
+  } finally {
+    await vscode.env.clipboard.writeText(savedClipboard);
+  }
   await vscode.window.showTextDocument(doc);
   check(/^Projects +\S/m.test(await view("zig-analyzer.showFileStatus", "file-status")), "Show File Status");
 

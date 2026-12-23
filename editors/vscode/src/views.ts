@@ -165,7 +165,7 @@ function health(result: HealthResult, f: Format): View {
     b.add(chunks);
     if (p.reason) b.add(["    ", [p.reason, "error"]]);
     const details: string[] = [];
-    if (p.source_files !== null) details.push(`${p.source_files} source files`);
+    if (p.source_files != null) details.push(`${p.source_files} source files`);
     if (p.last_build) details.push(`last build ${f.time(p.last_build.at_ms)}: ${p.last_build.files} files, ${p.last_build.diagnostics} diagnostics`);
     if (details.length) b.add(["    ", [details.join("; "), "comment"]]);
   }

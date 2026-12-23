@@ -423,7 +423,8 @@ async function copyHealthReport(): Promise<void> {
 }
 
 async function showMenu(): Promise<void> {
-  if (client?.state === State.Running) await refreshHealth(client);
+  // Open from the last snapshot at once: the menu is most needed when the server is unresponsive
+  if (client?.state === State.Running) void refreshHealth(client);
   const summary = healthState.menuSummary(lastHealth);
   const items: (vscode.QuickPickItem & { command?: string })[] = [
     ...(summary ? [{ ...summary, command: "zig-analyzer.showStatus" }, { label: "", kind: vscode.QuickPickItemKind.Separator }] : []),
