@@ -27,12 +27,21 @@
   },
   "onEnterRules": [
     {
-      "beforeText": "^\\s*///.*$",
+      "beforeText": "^\\s*///(?!/).*$",
       "action": { "indent": "none", "appendText": "/// " }
     },
     {
       "beforeText": "^\\s*//!.*$",
       "action": { "indent": "none", "appendText": "//! " }
+    },
+    {
+      "beforeText": "^\\s*//.*$",
+      "afterText": "\\S",
+      "action": { "indent": "none", "appendText": "// " }
+    },
+    {
+      "beforeText": "^\\s*\\\\\\\\.*$",
+      "action": { "indent": "none", "appendText": "\\\\" }
     }
   ],
   "wordPattern": "(@\"(?:[^\"\\\\]|\\\\.)*\")|(@?[A-Za-z_][A-Za-z0-9_]*)|(-?\\d[\\w.+-]*)"
