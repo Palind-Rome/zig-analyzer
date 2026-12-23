@@ -1913,6 +1913,16 @@ const Evaluator = struct {
         return null;
     }
 
+    /// Default value of a struct field, evaluated by the interpreter. A comptime field's value
+    /// is compared with the value typed ZON supplies, so the pointer place of the default
+    /// expression must not be lost to inference's interned representation.
+    fn interpretedFieldDefault(ev: *Evaluator, t: Index, field: Field) EvalError!Val {
+        const item = field.item orelse return error.Abort;
+        const ns = try queries.namespaceOfType(ev.r, t) orelse return error.Abort;
+        const owner = try ev.r.ownerKey(ns.file, item);
+        return thaw(try ev.r.ctx.get(queries.FieldDefault, .{ .owner = owner, .inst = queries.instOfType(ev.ip, t) }));
+    }
+
     /// Default value of a struct field
     fn fieldDefault(ev: *Evaluator, t: Index, field: Field) EvalError!Val {
         const item = field.item orelse return error.Abort;
@@ -1923,7 +1933,130 @@ const Evaluator = struct {
         const inst = queries.instOfType(ev.ip, t);
         const res = try ev.r.ctx.get(queries.Infer, .{ .owner = owner, .mode = .full, .inst = inst });
         if (@backingInt(default) < res.exprs.len) if (res.exprs[@backingInt(default)].val) |v| return try ev.coerce(Val.of(res.exprs[@backingInt(default)].ty, v), field.ty);
-        return thaw(try ownerValue(ev.r, owner, inst, field.ty));
+        return ev.interpretedFieldDefault(t, field);
+    }
+
+    /// The `ptr_base` an interned pointer value records, if any.
+    fn zonPtrBaseIndex(ip: *InternPool, x: Index) ?Index {
+        return switch (ip.key(x)) {
+            .ptr_value => |p| p.base,
+            .aggregate => |a| a.base,
+            .bytes => |b| b.base,
+            else => null,
+        };
+    }
+
+    /// `x` recording `base` as the place it points to.
+    fn zonAttachBase(ip: *InternPool, x: Index, base: Index) Error!Index {
+        return switch (ip.key(x)) {
+            .ptr_value => |p| try ip.get(.{ .ptr_value = .{ .ty = p.ty, .pointee = p.pointee, .base = base } }),
+            .aggregate => |a| try ip.get(.{ .aggregate = .{ .ty = a.ty, .elems = a.elems, .base = base } }),
+            .bytes => |b| try ip.get(.{ .bytes = .{ .ty = b.ty, .bytes = b.bytes, .base = base } }),
+            else => x,
+        };
+    }
+
+    /// The anonymous constant of type `ty` holding `x` when the compiler deduplicates it: values
+    /// containing pointers do not have such a value-only identity.
+    fn zonConstantBase(ev: *Evaluator, ty: Index, x: Index) Error!?Index {
+        const ip = ev.ip;
+        if (holdsPointer(ip, x)) return null;
+        return try ip.get(.{ .ptr_base = .{ .root = .{ .constant = .{ .ty = ty, .value = x } }, .path = &.{} } });
+    }
+
+    /// The whole anonymous constant a baseless interned pointer points to, when its
+    /// representation still records the pointee type. String literals interned outside the
+    /// interpreter record no place, but typed ZON comparison needs the type of the constant as
+    /// well as its bytes: an array `.{ 'h', 'i' }` and the string `"hi"` are different constants
+    /// even when both coerce to the same slice type.
+    fn zonAnonymousBase(ev: *Evaluator, x: Index) Error!?Index {
+        const ip = ev.ip;
+        if (zonPtrBaseIndex(ip, x) != null) return null;
+        var pointee_ty: Index = undefined;
+        var pointee: Index = undefined;
+        switch (ip.key(x)) {
+            .ptr_value => |p| {
+                const ptr = switch (ip.key(p.ty)) {
+                    .ptr_type => |q| if (q.size == .one) q else return null,
+                    else => return null,
+                };
+                pointee_ty = ptr.child;
+                pointee = p.pointee;
+            },
+            .aggregate => |agg| {
+                const ptr = switch (ip.key(agg.ty)) {
+                    .ptr_type => |q| if (q.size == .one) q else return null,
+                    else => return null,
+                };
+                switch (ip.key(ptr.child)) {
+                    .array_type, .tuple_type, .vector_type => {},
+                    else => return null,
+                }
+                pointee_ty = ptr.child;
+                pointee = try value.aggregate(ip, ev.a, ptr.child, agg.elems);
+            },
+            .bytes => |b| {
+                const ptr = switch (ip.key(b.ty)) {
+                    .ptr_type => |q| if (q.size == .one) q else return null,
+                    else => return null,
+                };
+                if (ip.key(ptr.child) != .array_type) return null;
+                pointee_ty = ptr.child;
+                pointee = try ip.get(.{ .bytes = .{ .ty = ptr.child, .bytes = b.bytes } });
+            },
+            else => return null,
+        }
+        return try ev.zonConstantBase(pointee_ty, pointee);
+    }
+
+    /// Interned value `x` in the representation comparing values of type `ty` requires:
+    /// pointer-to-array values coerced to slices take the slice type, whole anonymous constants
+    /// record the pointee type and value they are deduplicated by, and the same normalization
+    /// applies to every element. Places in declarations and inside anonymous constants are kept:
+    /// a pointer equal only in content is not the default's pointer there.
+    fn zonConstantAs(ev: *Evaluator, x: Index, ty: Index) Error!Index {
+        const ip = ev.ip;
+        var v = x;
+        if (try ev.zonAnonymousBase(v)) |base| v = try zonAttachBase(ip, v, base);
+        const actual_ty = value.typeOfValue(ip, v);
+        if (actual_ty != ty) if (try value.arrayPtrAsSlice(ip, .{ .ty = actual_ty, .val = v }, ty)) |coerced| {
+            v = coerced;
+        };
+        switch (ip.key(ty)) {
+            .optional_type => |child| {
+                const payload = value.optionalPayload(ip, v) orelse return v;
+                return try value.wrapOptional(ip, ty, try ev.zonConstantAs(payload, child));
+            },
+            else => {},
+        }
+        switch (ip.key(v)) {
+            .aggregate => |agg| {
+                const elems = try ev.a.alloc(Index, agg.elems.len);
+                for (agg.elems, elems, 0..) |elem, *out, i| {
+                    const elem_ty = ev.elemTypeOf(ty, i);
+                    out.* = if (elem_ty == .unknown) elem else try ev.zonConstantAs(elem, elem_ty);
+                }
+                const normalized = try value.aggregate(ip, ev.a, agg.ty, elems);
+                return if (agg.base) |base| try zonAttachBase(ip, normalized, base) else normalized;
+            },
+            .ptr_value => |p| {
+                const child = switch (ip.key(ty)) {
+                    .ptr_type => |ptr| if (ptr.size == .one) ptr.child else return v,
+                    else => return v,
+                };
+                const pointee = try ev.zonConstantAs(p.pointee, child);
+                if (pointee == p.pointee) return v;
+                return try ip.get(.{ .ptr_value = .{ .ty = p.ty, .pointee = pointee, .base = p.base } });
+            },
+            .union_value => |u| {
+                const payload_ty = try ev.unionFieldType(ty, u.tag);
+                if (payload_ty == .unknown) return v;
+                const payload = try ev.zonConstantAs(u.payload, payload_ty);
+                if (payload == u.payload) return v;
+                return try ip.get(.{ .union_value = .{ .ty = u.ty, .tag = u.tag, .payload = payload } });
+            },
+            else => return v,
+        }
     }
 
     // ── Typed ZON validation ─────────────────────────────────────────
@@ -2198,7 +2331,8 @@ const Evaluator = struct {
                     if (!p.is_const) return error.Abort;
                     const pointee = try ev.zonEvalMode(f, e, p.child, parent_optional);
                     const frozen = try ev.freeze(pointee) orelse return error.Abort;
-                    return Val.of(t, try ev.pointerTo(t, frozen, null));
+                    const base = try ev.zonConstantBase(p.child, frozen);
+                    return Val.of(t, try ev.pointerTo(t, frozen, base));
                 },
                 .slice => {
                     if (!p.is_const) return error.Abort;
@@ -2208,7 +2342,8 @@ const Evaluator = struct {
                             const array = try ev.eval(f, e, array_ty);
                             const frozen = try ev.freeze(array) orelse return error.Abort;
                             const array_ptr = try ip.ptrTo(array_ty, .one, true);
-                            return Val.of(t, try ev.pointerTo(array_ptr, frozen, null));
+                            const base = try ev.zonConstantBase(array_ty, frozen);
+                            return Val.of(t, try ev.pointerTo(array_ptr, frozen, base));
                         },
                         .literal => |text| {
                             const s = try Body.stringLiteralValue(ev.a, text) orelse return error.Abort;
@@ -2222,7 +2357,8 @@ const Evaluator = struct {
                             const array_ty = try ip.get(.{ .array_type = .{ .len = s.len, .child = .u8_type, .sentinel = zero } });
                             const array = try ip.get(.{ .bytes = .{ .ty = array_ty, .bytes = s } });
                             const array_ptr = try ip.ptrTo(array_ty, .one, true);
-                            return Val.of(t, try ev.pointerTo(array_ptr, array, null));
+                            const base = try ev.zonConstantBase(array_ty, array);
+                            return Val.of(t, try ev.pointerTo(array_ptr, array, base));
                         },
                         else => {},
                     }
@@ -4469,7 +4605,14 @@ const Evaluator = struct {
                 return ev.extend(base, @intCast(i));
             },
             .index => |x| {
-                const base = try ev.placeOrPointee(f, x.lhs, use);
+                const base = ev.placeOrPointee(f, x.lhs, use) catch |err| base_place: {
+                    if (use != .address or err != error.Abort) return err;
+                    // Indexing a comptime-known array that is not a place still points into the
+                    // anonymous constant the array value is materialized as in the compiler.
+                    const v = try ev.eval(f, x.lhs, null);
+                    const ref = try ev.anonymousSequencePlace(v) orelse return error.Abort;
+                    break :base_place PlaceThrough{ .ref = ref };
+                };
                 const i = std.math.cast(u32, try ev.evalInt(f, x.index, .usize_type)) orelse return error.Abort;
                 // Index `len` of a range reached through a pointer with a sentinel is the
                 // element of the storage right after the range (`t[4] = 1` for
@@ -4505,6 +4648,20 @@ const Evaluator = struct {
     /// A place, and the type of the pointer it was reached through (null for the place itself)
     const PlaceThrough = struct { ref: Ref, ptr_ty: ?Index = null };
 
+    /// The anonymous constant a comptime-known array, vector or tuple value is materialized as
+    /// in the compiler when a place inside it is taken; null when it is not such a value or its
+    /// identity is not its type and value alone.
+    fn anonymousSequencePlace(ev: *Evaluator, v: Val) EvalError!?Ref {
+        switch (ev.ip.key(v.ty)) {
+            .array_type, .vector_type, .tuple_type => {},
+            else => return null,
+        }
+        const frozen = try ev.freeze(v) orelse return null;
+        if (holdsPointer(ev.ip, frozen)) return null;
+        const cell = try ev.constantPlace(v.ty, frozen);
+        return .{ .cell = cell, .path = &.{}, .is_const = true, .immutable = true };
+    }
+
     /// Place; when its value is a pointer to storage of this evaluation, or for `&` to a place an
     /// interned pointer records (`basePlace`), the place it points to instead (automatic
     /// dereferencing)
@@ -4520,6 +4677,7 @@ const Evaluator = struct {
             .binary, .call, .builtin_call, .slice => {
                 if (use == .write and f.body.expr(e) == .slice) return error.Abort;
                 const p = try ev.eval(f, e, null);
+                if (use == .address) if (try ev.anonymousSequencePlace(p)) |r| return .{ .ref = r };
                 return switch (p.v) {
                     .ref => |r| .{ .ref = ev.through(r, p.ty), .ptr_ty = p.ty },
                     else => if (use == .address and ev.ip.key(p.ty) == .ptr_type) .{ .ref = try ev.basePlace(p) orelse return error.Abort } else error.Abort,
@@ -4976,47 +5134,29 @@ const Evaluator = struct {
     }
 
     /// Checks the value supplied for a comptime field in typed ZON against the field's default.
-    /// The compiler rejects a different value; aborting keeps the import type-only instead of
-    /// letting the mismatched value choose inference results.
+    /// Equal anonymous constants are interned as one value; a different value, and a value whose
+    /// equality cannot be determined, does not match. The compiler rejects a mismatch; aborting
+    /// keeps the import type-only instead of letting the mismatched value choose inference results.
     fn zonComptimeFieldMatches(ev: *Evaluator, t: Index, i: usize, fl: Field, supplied: Val) EvalError!void {
         if (!ev.zon) return;
-        const attrs = try ev.fieldAttrs(t, i, fl);
-        if (!attrs.is_comptime) return;
-        const default = switch (ev.ip.key(t)) {
+        if (!(try ev.fieldAttrs(t, i, fl)).is_comptime) return;
+        const expected_raw: Index = switch (ev.ip.key(t)) {
             .tuple_type => |tt| blk: {
                 const x = InternPool.fieldValue(tt.values, i);
                 if (x == .runtime or x == .unknown) return error.Abort;
-                break :blk Val.of(fl.ty, x);
+                break :blk x;
             },
             .anon_struct_type => |a| blk: {
                 const x = InternPool.fieldValue(a.values, i);
                 if (x == .runtime or x == .unknown) return error.Abort;
-                break :blk Val.of(fl.ty, x);
+                break :blk x;
             },
-            else => try ev.fieldDefault(t, fl),
+            else => try ev.freeze(try ev.interpretedFieldDefault(t, fl)) orelse return error.Abort,
         };
-        if (!try ev.zonValuesEqual(fl.ty, supplied, default)) return error.Abort;
-    }
-
-    /// Equality of two values of a comptime field. A non-null optional is represented by its
-    /// payload, so its payload is compared in the payload type; this keeps slice contents and
-    /// anonymous constants on the pointer equality rules.
-    fn zonValuesEqual(ev: *Evaluator, ty: Index, a: Val, b: Val) EvalError!bool {
-        switch (ev.ip.key(ty)) {
-            .optional_type => |child| {
-                const pa = try ev.unwrapOptional(a, child);
-                const pb = try ev.unwrapOptional(b, child);
-                if (pa == null or pb == null) return pa == null and pb == null;
-                return ev.zonValuesEqual(child, pa.?, pb.?);
-            },
-            else => {},
-        }
-        const xa = try ev.freeze(a) orelse return error.Abort;
-        const xb = try ev.freeze(b) orelse return error.Abort;
-        // The compiler compares the values stored in comptime fields by their interned
-        // identity, not by `==`: signed zeroes and pointers to different arrays differ even
-        // when their numeric values or bytes compare equal.
-        return xa == xb;
+        const expected = try ev.zonConstantAs(expected_raw, fl.ty);
+        const actual = try ev.zonConstantAs(try ev.freeze(supplied) orelse return error.Abort, fl.ty);
+        if (actual == expected) return;
+        return error.Abort;
     }
 
     /// `.{ ... }` without a result type: a tuple or an anonymous struct
