@@ -345,13 +345,17 @@ pub fn ownerValue(r: *Resolver, owner: hir.OwnerKey, inst: ?Index, want: ?Index)
 /// `bodyQuota`). `bindings` may be shorter than `body.bindings` (a signature-mode result holds
 /// only the signature prefix): the remaining bindings stay unknown.
 pub fn exprValue(r: *Resolver, file: FileId, item: u32, body: *const Body, e: ExprId, inst: ?Index, bindings: []const TypedValue, want: ?Index, quota: u32) Error!TypedValue {
+    return exprValueMode(r, file, item, body, e, inst, bindings, want, quota, false);
+}
+
+fn exprValueMode(r: *Resolver, file: FileId, item: u32, body: *const Body, e: ExprId, inst: ?Index, bindings: []const TypedValue, want: ?Index, quota: u32, zon_mode: bool) Error!TypedValue {
     // Evaluations started outside a computation in a compilation (such as by goto) run in the
     // compilation of `file` and `inst`
     const scope = if (r.context == null) try queries.enterContext(r, file, inst) else null;
     defer if (scope) |s| s.leave();
     var arena: std.heap.ArenaAllocator = .init(r.ctx.db.gpa);
     defer arena.deinit();
-    var ev: Evaluator = .{ .r = r, .ip = r.ctx.db.env.ip, .a = arena.allocator(), .arena = &arena, .quota = quota };
+    var ev: Evaluator = .{ .r = r, .ip = r.ctx.db.env.ip, .a = arena.allocator(), .arena = &arena, .quota = quota, .zon = zon_mode };
     defer ev.deinit();
     var frame = try ev.newFrame(file, item, body, inst);
     for (bindings, frame.slots[0..bindings.len]) |b, *slot| slot.* = Evaluator.thaw(b);
@@ -370,7 +374,7 @@ pub fn typedZonValue(r: *Resolver, file: FileId, want: Index, quota: u32) Error!
     } else return only_type;
     const body = try r.body(file, item);
     const root = body.value orelse return only_type;
-    const tv = try exprValue(r, file, item, body, root, null, &.{}, want, quota);
+    const tv = try exprValueMode(r, file, item, body, root, null, &.{}, want, quota, true);
     return if (tv.ty == want) tv else only_type;
 }
 
@@ -1179,6 +1183,8 @@ const Evaluator = struct {
     freeze_depth: u32 = 0,
     /// Tracking of string literal origins (see `stringOrigin`)
     track: ?*Tracking = null,
+    /// The expression belongs to a `.zon` file: result types follow the compiler's ZON lowering
+    zon: bool = false,
     /// Results of calls whose arguments contain non-interned integers (see `scalarCall`); shared
     /// by the calls at every level of this evaluation
     calls: ?*CallMemo = null,
@@ -1909,7 +1915,89 @@ const Evaluator = struct {
 
     fn eval(ev: *Evaluator, f: *Frame, e: ExprId, want: ?Index) EvalError!Val {
         try ev.tick();
+        if (ev.zon) return ev.zonEval(f, e, want);
+        return ev.evalZig(f, e, want);
+    }
+
+    fn evalZig(ev: *Evaluator, f: *Frame, e: ExprId, want: ?Index) EvalError!Val {
         return ev.coerce(try ev.evalInner(f, e, want), want);
+    }
+
+    /// ZON lowering parses a value according to its result type: an optional parses as its
+    /// payload, a single-item pointer as its pointee, and an untyped literal of a slice as an
+    /// array. Mutable, many-item and C pointers, nested optionals, and error unions are not
+    /// available in ZON.
+    fn zonEval(ev: *Evaluator, f: *Frame, e: ExprId, want: ?Index) EvalError!Val {
+        return ev.zonEvalMode(f, e, want, false);
+    }
+
+    fn zonEvalMode(ev: *Evaluator, f: *Frame, e: ExprId, want: ?Index, parent_optional: bool) EvalError!Val {
+        const ip = ev.ip;
+        const t = want orelse return ev.evalZig(f, e, want);
+        if (zonNestedOptional(ip, t, parent_optional)) return error.Abort;
+        switch (ip.key(t)) {
+            .error_union_type => return error.Abort,
+            .optional_type => |child| {
+                if (parent_optional) return error.Abort;
+                if (zonNull(f, e)) return ev.evalZig(f, e, want);
+                const payload = try ev.zonEvalMode(f, e, child, true);
+                return ev.wrapOptional(t, payload);
+            },
+            .ptr_type => |p| switch (p.size) {
+                .one => {
+                    if (!p.is_const) return error.Abort;
+                    const pointee = try ev.zonEvalMode(f, e, p.child, parent_optional);
+                    const frozen = try ev.freeze(pointee) orelse return error.Abort;
+                    return Val.of(t, try ev.pointerTo(t, frozen, null));
+                },
+                .slice => {
+                    if (!p.is_const) return error.Abort;
+                    switch (f.body.expr(e)) {
+                        .init => |init| if (init.ty == null) {
+                            const array_ty = try ip.get(.{ .array_type = .{ .len = init.fields.len, .child = p.child, .sentinel = p.sentinel } });
+                            const array = try ev.eval(f, e, array_ty);
+                            const frozen = try ev.freeze(array) orelse return error.Abort;
+                            return Val.of(t, try ev.pointerTo(t, frozen, null));
+                        },
+                        .literal => |text| {
+                            const s = try Body.stringLiteralValue(ev.a, text) orelse return error.Abort;
+                            if (p.child != .u8_type) return error.Abort;
+                            if (p.attrs.alignment != .natural and (p.attrs.alignment.bytes() orelse 0) != 1) return error.Abort;
+                            if (p.sentinel) |sentinel| {
+                                const x = value.intOf(ip, sentinel) orelse return error.Abort;
+                                if (x != 0) return error.Abort;
+                            }
+                            const zero = try ip.get(.{ .int_value = .{ .ty = .u8_type, .value = 0 } });
+                            const array_ty = try ip.get(.{ .array_type = .{ .len = s.len, .child = .u8_type, .sentinel = zero } });
+                            const array = try ip.get(.{ .bytes = .{ .ty = array_ty, .bytes = s } });
+                            return Val.of(t, try ev.pointerTo(t, array, null));
+                        },
+                        else => {},
+                    }
+                    return ev.evalZig(f, e, want);
+                },
+                .many, .c => return error.Abort,
+            },
+            else => return ev.evalZig(f, e, want),
+        }
+    }
+
+    /// Whether optionals nest through the single-item pointers of `t`; other type constructors
+    /// start a new optional nesting level
+    fn zonNestedOptional(ip: *InternPool, t: Index, parent_optional: bool) bool {
+        return switch (ip.key(t)) {
+            .optional_type => |child| parent_optional or zonNestedOptional(ip, child, true),
+            .ptr_type => |p| p.size == .one and zonNestedOptional(ip, p.child, parent_optional),
+            else => false,
+        };
+    }
+
+    /// Whether `e` is the primitive `null`
+    fn zonNull(f: *Frame, e: ExprId) bool {
+        return switch (f.body.expr(e)) {
+            .name_ref => |name| !f.body.nameRefIsEscaped(e) and std.mem.eql(u8, name, "null"),
+            else => false,
+        };
     }
 
     /// Operand of a rounding builtin with the result type `want` (matches the compiler's

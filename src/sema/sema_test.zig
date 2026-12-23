@@ -14338,6 +14338,56 @@ test "@import of a zon file is its value in inference and comptime evaluation" {
     }
 }
 
+test "@import of a typed zon file evaluates slice and pointer fields" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    _ = try w.add("/p/cfg.zon", ".{ .slice = .{ 'h', 'i' }, .str = \"hi\", .zstr = \"hi\", .arr_slice = .{ .{ 1, 2 }, .{ 3, 4 } }, .ptr = 5, .ptr_ptr = 6, .opt_slice = .{ 'o', 'k' }, .opt_ptr = 7, .null_slice = null }");
+    const src =
+        \\const Cfg = struct {
+        \\    slice: []const u8,
+        \\    str: []const u8,
+        \\    zstr: [:0]const u8,
+        \\    arr_slice: []const [2]u8,
+        \\    ptr: *const u8,
+        \\    ptr_ptr: *const *const u8,
+        \\    opt_slice: ?[]const u8,
+        \\    opt_ptr: ?*const u8,
+        \\    null_slice: ?[]const u8,
+        \\};
+        \\const cfg: Cfg = @import("cfg.zon");
+        \\const slice_len = cfg.slice.len;
+        \\const slice_first = cfg.slice[0];
+        \\const str_len = cfg.str.len;
+        \\const zstr_sentinel = cfg.zstr[2];
+        \\const nested = cfg.arr_slice[1][0];
+        \\const pointed = cfg.ptr.*;
+        \\const pointed_twice = cfg.ptr_ptr.*.*;
+        \\const opt_len = cfg.opt_slice.?.len;
+        \\const opt_pointed = cfg.opt_ptr.?.*;
+        \\const null_is_null = cfg.null_slice == null;
+    ;
+    const f = try w.add("/p/main.zig", src);
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "slice_len", "usize = 2" },
+        .{ "slice_first", "u8 = 104" },
+        .{ "str_len", "usize = 2" },
+        .{ "zstr_sentinel", "u8 = 0" },
+        .{ "nested", "u8 = 3" },
+        .{ "pointed", "u8 = 5" },
+        .{ "pointed_twice", "u8 = 6" },
+        .{ "opt_len", "usize = 2" },
+        .{ "opt_pointed", "u8 = 7" },
+        .{ "null_is_null", "bool = true" },
+    };
+    for (cases) |c| {
+        testing.expectEqualStrings(c[1], try typeAt(&w, f.file, src, c[0], 0)) catch |err| {
+            std.debug.print("type of `{s}`\n", .{c[0]});
+            return err;
+        };
+    }
+}
+
 test "types of zon values are the same only for the same literal of the same file" {
     var w: World = undefined;
     try w.init();

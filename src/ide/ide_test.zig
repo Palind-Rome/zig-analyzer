@@ -3021,8 +3021,8 @@ test "an import selected by a typed zon configuration resolves across files" {
     ;
     const file = (try w.add("/p/main.zig", text)).file;
     const steps = [_]struct { zon: []const u8, members: []const u8, declaration: []const u8 }{
-        .{ .zon = ".{ .has_hal = true, .name = \"rp2xxx\" }", .members = "pins", .declaration = "const rp2xxx: type = hal" },
-        .{ .zon = ".{ .has_hal = false, .name = \"rp2xxx\" }", .members = "", .declaration = "const rp2xxx: type = void" },
+        .{ .zon = ".{ .has_hal = true, .name = .{ 'r', 'p', '2', 'x', 'x', 'x' } }", .members = "pins", .declaration = "const rp2xxx: type = hal" },
+        .{ .zon = ".{ .has_hal = false, .name = .{ 'r', 'p', '2', 'x', 'x', 'x' } }", .members = "", .declaration = "const rp2xxx: type = void" },
     };
     for (steps) |step| {
         _ = try w.add("/p/config.zon", step.zon);
