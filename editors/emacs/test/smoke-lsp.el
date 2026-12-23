@@ -174,6 +174,20 @@
                 (string-match-p "^Projects  +.*last build" (buffer-string)))
            "file status view"))
 
+        (zig-analyzer-status)
+        (with-current-buffer "*zig-analyzer status*"
+          (zig-analyzer-lsp-smoke--check
+           (and (string-match-p "^Health$" (buffer-string))
+                (string-match-p "^  Zig  +[0-9]" (buffer-string))
+                (string-match-p "^Version  +[0-9]" (buffer-string)))
+           "status view with health"))
+
+        (let ((kill-ring nil))
+          (zig-analyzer-copy-health-report)
+          (zig-analyzer-lsp-smoke--check
+           (string-match-p "^Projects:$" (or (car kill-ring) ""))
+           "health report"))
+
         (lsp-workspace-shutdown workspace)
         (let ((proc (lsp--workspace-cmd-proc workspace)))
           (zig-analyzer-lsp-smoke--wait

@@ -424,6 +424,90 @@
                      "  b         1     0        0      1\\.50     1\\.00    1\\.50      1     1     10 B     0           0$")
              (buffer-string)))))
 
+(defconst zig-analyzer-test--health
+  '(:level "error" :summary "project /work/app failed to configure"
+    :server (:version "0.8.0" :built_with_zig "0.16.0" :log_file nil)
+    :zig (:path "/usr/bin/zig" :version "0.16.0" :lib_dir "/usr/lib/zig"
+          :matches_build :json-false :supported t :error nil)
+    :projects [(:root "/work/app" :sub_project nil :state "failed"
+                :reason "no step named test" :source_files 12
+                :last_build (:at_ms 1700000000000 :files 1 :diagnostics 3))
+               (:root "/work/dep" :sub_project t :state "loading" :reason nil
+                :source_files nil :last_build nil)]
+    :problems [(:severity "error" :source "project" :project "/work/app"
+                :message "no step named test")]
+    :warnings [(:at_ms 1700000000000 :source "zig" :message "zig is old")]
+    :report "zig-analyzer 0.8.0\nHealth: error")
+  "A health result with a failed project.")
+
+(defun zig-analyzer-test--status-view (health)
+  "Return the status view with the health answer HEALTH, a plist or an error."
+  (cl-letf (((symbol-function 'jsonrpc-request)
+             (lambda (_server method &rest _)
+               (pcase method
+                 (:zig-analyzer/health
+                  (if (stringp health) (error "%s" health) health))
+                 (_ '(:version "0.8.0" :revision 3 :files 10 :writes 2
+                      :deep_verifications 0 :max_rss_kb 0 :heap_bytes 0
+                      :intern_pool_items 0 :intern_pool_bytes 0 :queries []))))))
+    (zig-analyzer--view-open 'server 'status "test" nil)))
+
+(ert-deftest zig-analyzer-view-status-health ()
+  (with-current-buffer (zig-analyzer-test--status-view zig-analyzer-test--health)
+    (let ((text (buffer-string)))
+      (should (string-prefix-p "Health\n" text))
+      (should (string-match-p "^  Status  +error: project /work/app failed to configure$" text))
+      (should (string-match-p "^  Server  +0\\.8\\.0 (built with zig 0\\.16\\.0)$" text))
+      (should (string-match-p
+               "^  Zig  +0\\.16\\.0 (differs from the version built with), /usr/bin/zig, lib /usr/lib/zig$"
+               text))
+      (should (string-match-p "^  Log file  +none (stderr only)$" text))
+      (should (string-match-p
+               "^  /work/app  failed: no step named test, 12 source files, last build 2023-11-14 22:13:20 UTC with 3 diagnostics in 1 files$"
+               text))
+      (should (string-match-p "^  /work/dep  loading (sub-project)$" text))
+      (should (string-match-p "^  error (project /work/app): no step named test$" text))
+      (should (string-match-p "^  2023-11-14 22:13:20 UTC (zig): zig is old$" text))
+      ;; The statistics come after the health
+      (should (< (string-match "^Performance$" text) (string-match "^Version " text))))
+    (should (equal (zig-analyzer-test--line-target (current-buffer) "/work/dep")
+                   '(:file "/work/dep")))))
+
+(ert-deftest zig-analyzer-view-status-without-health ()
+  ;; A server without the request still shows its statistics
+  (with-current-buffer (zig-analyzer-test--status-view "Method not found")
+    (let ((text (buffer-string)))
+      (should (string-match-p "^Health not available: Method not found$" text))
+      (should (string-match-p "^Version  +0\\.8\\.0$" text)))))
+
+(ert-deftest zig-analyzer-copy-health-report ()
+  (let ((kill-ring nil))
+    (cl-letf (((symbol-function 'zig-analyzer--client-target) (lambda () 'server))
+              ((symbol-function 'jsonrpc-request)
+               (lambda (&rest _) zig-analyzer-test--health))
+              ((symbol-function 'message) #'ignore))
+      (zig-analyzer-copy-health-report))
+    (should (equal kill-ring '("zig-analyzer 0.8.0\nHealth: error"))))
+  (let ((kill-ring nil))
+    (cl-letf (((symbol-function 'zig-analyzer--client-target) (lambda () 'server))
+              ((symbol-function 'jsonrpc-request)
+               (lambda (&rest _) (error "Method not found"))))
+      (should-error (zig-analyzer-copy-health-report) :type 'user-error))
+    (should-not kill-ring)))
+
+(ert-deftest zig-analyzer-health-lsp-mode-hash-tables ()
+  ;; lsp-mode answers with hash tables; the health view reads them as plists
+  (let ((health (make-hash-table :test 'equal))
+        (server (make-hash-table :test 'equal)))
+    (puthash "summary" "zig 0.16.0, 1 project loaded" health)
+    (puthash "level" "ok" health)
+    (puthash "report" "the report" health)
+    (puthash "version" "0.8.0" server)
+    (puthash "server" server health)
+    (let ((plist (zig-analyzer--plist-data health)))
+      (should (equal (plist-get plist :report) "the report"))
+      (should (equal (plist-get (plist-get plist :server) :version) "0.8.0")))))
+
 (ert-deftest zig-analyzer-view-syntax-tree ()
   (let ((source (generate-new-buffer "source.zig")))
     (unwind-protect
@@ -528,10 +612,11 @@
       (zig-analyzer-module-graph)
       (zig-analyzer-reload-workspace))
     (let* ((sent (nreverse requests))
-           (file-status (cdr (nth 1 sent)))
+           (file-status (cdr (nth 2 sent)))
            (uri (plist-get (plist-get file-status :textDocument) :uri)))
       (should (equal (mapcar #'car sent)
                      '(:zig-analyzer/status
+                       :zig-analyzer/health
                        :zig-analyzer/fileStatus
                        :zig-analyzer/packages
                        :zig-analyzer/syntaxTree
