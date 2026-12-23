@@ -34,7 +34,6 @@ const queries = @import("queries.zig");
 const value = @import("value.zig");
 const bigint = @import("bigint.zig");
 const eval = @import("eval.zig");
-const zon = @import("zon.zig");
 const SyntaxKind = @import("../syntax/kind.zig").SyntaxKind;
 
 pub const Error = resolve.Error;
@@ -2012,11 +2011,15 @@ const Inferrer = struct {
             for (args) |a| _ = try inf.infer(a, null);
             const target = try inf.r.importTarget(inf.file, inf.body, args) orelse return .unknown;
             const tv = try queries.importValue(inf.r, target);
-            // With a result type, the compiler parses ZON according to the result type: for values
-            // other than scalars, only the result type is taken (see `zon.isScalar`)
+            // With a result type, the compiler parses ZON according to the result type: the root
+            // expression is evaluated with the result type. Invalid typed values stay type-only.
             if (inf.r.isZon(target)) if (expected) |want| {
                 if (inf.dead == 0) try inf.zon_imports.append(inf.scratch, .{ .file = target, .ty = want });
-                if (want != .unknown and want != tv.ty and !zon.isScalar(tv.ty)) return .{ .ty = want };
+                if (want != .unknown and want != tv.ty) {
+                    if (inf.dead != 0 or inf.r.ctx.incomplete()) return .{ .ty = want };
+                    if (!try eval.zonValueHasType(inf.r, target, want)) return .{ .ty = want };
+                    return try eval.typedZonValue(inf.r, target, want, inf.branchQuota());
+                }
             };
             return tv;
         }

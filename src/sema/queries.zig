@@ -570,6 +570,24 @@ pub const ZonValue = struct {
     }
 };
 
+/// Lossless shape of a `.zon` file for typed-ZON validation (see `zon.lowerShape`)
+pub const ZonShape = struct {
+    pub const kind: engine.Kind = .derived;
+    pub const Key = FileId;
+    pub const Value = TypedValue;
+
+    pub fn compute(ctx: *Db.Ctx, file: Key) engine.Error!Value {
+        if (ctx.stackExhausted()) {
+            ctx.exhausted();
+            return .unknown;
+        }
+        const untyped = try ctx.get(ZonValue, file);
+        if (untyped.ty != .unknown) return untyped;
+        const source = try ctx.get(database.syntax.SourceText, file);
+        return zon.lowerShape(ctx.db.gpa, ctx.db.env.ip, file, source.text);
+    }
+};
+
 /// How the files that may import a `.zon` file import it: the `@import` call sites in the files of
 /// the module graph that import it directly (see `infer.Result.zon_imports`; build scripts and files
 /// outside the modules are not searched).
@@ -1151,8 +1169,12 @@ fn tupleDecl(r: *Resolver, tree: *const ItemTree, ns: Namespace, inst: ?Index) r
     const values = try r.arena.alloc(Index, members.len);
     for (members, types, values) |m, *t, *v| {
         t.* = (try defType(r, .{ .item = .{ .file = ns.file, .item = m } }, null, inst)).ty;
-        // The values of comptime fields belong to the type and are not evaluated here
-        v.* = if (tree.items[m].flags.is_comptime) .unknown else .runtime;
+        // The values of comptime fields belong to the type
+        v.* = if (tree.items[m].flags.is_comptime) blk: {
+            const owner = try r.ownerKey(ns.file, m);
+            const default = try eval.ownerValue(r, owner, inst, t.*);
+            break :blk default.val orelse .unknown;
+        } else .runtime;
     }
     return try r.ctx.db.env.ip.get(.{ .tuple_type = .{ .types = types, .values = InternPool.fieldValues(values) } });
 }
