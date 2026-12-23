@@ -152,13 +152,13 @@ test "runnables: a build.zig project with a test-filter option runs each test th
     try testing.expectEqualStrings(
         \\4 run zig build run: zig build run (in <root>) [debug: zig build install --prefix <root>/.zig-cache/zig-analyzer-debug (in <root>) -> <root>/.zig-cache/zig-analyzer-debug/bin/app]
         \\8 test zig build test: zig build test (in <root>)
-        \\8 test test "adds \"two\"" (test): zig build test -Dtest-filter=test.adds "two" (in <root>)
-        \\12 test test main (test): zig build test -Dtest-filter=decltest.main (in <root>)
+        \\8 test test "adds \"two\"" (test): zig build test -Dtest-filter=main.test.adds "two" (in <root>)
+        \\12 test test main (test): zig build test -Dtest-filter=main.decltest.main (in <root>)
         \\
     , try s.runnables(u));
 }
 
-test "runnables: without a test-filter option, single tests of a self-contained file run with zig test" {
+test "runnables: without a test-filter option, a file of a compilation is not run with zig test" {
     var s: Session = undefined;
     const build = try std.mem.replaceOwned(u8, testing.allocator, app_build,
         \\    const filter = b.option([]const u8, "test-filter", "Run only the tests whose names contain this");
@@ -177,9 +177,6 @@ test "runnables: without a test-filter option, single tests of a self-contained 
     try testing.expectEqualStrings(
         \\4 run zig build run: zig build run (in <root>) [debug: zig build install --prefix <root>/.zig-cache/zig-analyzer-debug (in <root>) -> <root>/.zig-cache/zig-analyzer-debug/bin/app]
         \\8 test zig build test: zig build test (in <root>)
-        \\8 test test "adds \"two\"": zig test <root>/src/main.zig --test-filter test.adds "two" (in <root>) [debug: zig test <root>/src/main.zig --test-filter test.adds "two" --test-no-exec -femit-bin=<cache>/test-main (in <root>) -> <cache>/test-main]
-        \\12 test test main: zig test <root>/src/main.zig --test-filter decltest.main (in <root>) [debug: zig test <root>/src/main.zig --test-filter decltest.main --test-no-exec -femit-bin=<cache>/test-main (in <root>) -> <cache>/test-main]
-        \\14 test zig test main.zig: zig test <root>/src/main.zig (in <root>) [debug: zig test <root>/src/main.zig --test-no-exec -femit-bin=<cache>/test-main (in <root>) -> <cache>/test-main]
         \\
     , try s.runnables(u));
     // A file that needs a module from build.zig cannot run on its own
@@ -203,7 +200,7 @@ test "runnables: a file outside any project runs with zig run and zig test" {
     const u = try s.open("script.zig", text);
     try testing.expectEqualStrings(
         \\1 run zig run script.zig: zig run <root>/script.zig (in <root>) [debug: zig build-exe <root>/script.zig -femit-bin=<cache>/script (in <root>) -> <cache>/script]
-        \\2 test test "one": zig test <root>/script.zig --test-filter test.one (in <root>) [debug: zig test <root>/script.zig --test-filter test.one --test-no-exec -femit-bin=<cache>/test-script (in <root>) -> <cache>/test-script]
+        \\2 test test "one": zig test <root>/script.zig --test-filter script.test.one (in <root>) [debug: zig test <root>/script.zig --test-filter script.test.one --test-no-exec -femit-bin=<cache>/test-script (in <root>) -> <cache>/test-script]
         \\
     , try s.runnables(u));
 }

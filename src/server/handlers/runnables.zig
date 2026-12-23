@@ -93,6 +93,9 @@ const Entry = struct {
     /// The `--test-filter` that selects the test (`test.<name>`, `decltest.<name>`); null for
     /// `main` and for a test without a name
     filter: ?[]const u8,
+    /// `filter` starts at the root of the file: the names of all containers around the test are in
+    /// it, so a file prefix makes it a full name
+    chain_complete: bool = false,
     /// The test's name as written (`"adds"`, `foo`)
     name: ?[]const u8,
     start: u32,
@@ -109,14 +112,30 @@ fn entries(arena: Allocator, items: *const ItemTree, map: *const ItemTree.AstIdM
         const node = map.get(item.ast_id) orelse continue;
         var entry: Entry = .{ .kind = if (is_main) .run else .@"test", .filter = null, .name = item.name, .start = declStart(node), .end = node.range().end };
         if (!is_main) if (item.name) |name| {
+            // The containers around the test, outermost first: the compiler names a test
+            // `<file>.<containers>.test.<name>` and a filter matches by substring
+            var chain: std.ArrayList([]const u8) = .empty;
+            var complete = true;
+            var cont = item.container;
+            while (cont != 0) {
+                const cn = items.containers[cont];
+                if (cn.name) |n| try chain.append(arena, n) else {
+                    complete = false;
+                    break;
+                }
+                cont = if (cn.parent_item) |pi| items.items[pi].container else break;
+            }
+            std.mem.reverse([]const u8, chain.items);
+            const prefix = if (chain.items.len == 0) "" else try std.mem.concat(arena, u8, &.{ try std.mem.join(arena, ".", chain.items), "." });
+            entry.chain_complete = complete;
             entry.filter = if (name.len >= 2 and name[0] == '"')
                 // The name of a test is the value of its string literal
-                if (std.zig.string_literal.parseAlloc(arena, name)) |value| try std.fmt.allocPrint(arena, "test.{s}", .{value}) else |err| switch (err) {
+                if (std.zig.string_literal.parseAlloc(arena, name)) |value| try std.fmt.allocPrint(arena, "{s}test.{s}", .{ prefix, value }) else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => null,
                 }
             else
-                try std.fmt.allocPrint(arena, "decltest.{s}", .{name});
+                try std.fmt.allocPrint(arena, "{s}decltest.{s}", .{ prefix, name });
         };
         try out.append(arena, entry);
     }
@@ -126,6 +145,29 @@ fn entries(arena: Allocator, items: *const ItemTree, map: *const ItemTree.AstIdM
         }
     }.lessThan);
     return out.items;
+}
+
+/// The filter of `e` with the namespace of its file (`util.x` for `util/x.zig` in a module rooted
+/// in the same directory): the compiler's full name, which other files and containers do not match
+fn qualified(arena: Allocator, file_prefix: ?[]const u8, e: Entry) Allocator.Error!?[]const u8 {
+    const filter = e.filter orelse return null;
+    const fp = file_prefix orelse return filter;
+    if (!e.chain_complete) return filter;
+    return try std.fmt.allocPrint(arena, "{s}.{s}", .{ fp, filter });
+}
+
+/// The namespace of `path` in the module rooted in `root_file`; null when it is not below it
+fn fileNamespace(arena: Allocator, root_file: []const u8, path: []const u8) Allocator.Error!?[]const u8 {
+    if (std.mem.eql(u8, root_file, path)) return try arena.dupe(u8, std.fs.path.stem(path));
+    const dir = std.fs.path.dirname(root_file) orelse return null;
+    if (path.len <= dir.len + 1 or !std.mem.startsWith(u8, path, dir) or (path[dir.len] != '/' and path[dir.len] != '\\')) return null;
+    const rel = path[dir.len + 1 ..];
+    if (!std.mem.endsWith(u8, rel, ".zig")) return null;
+    const out = try arena.dupe(u8, rel[0 .. rel.len - 4]);
+    for (out) |*ch| if (ch.* == '/' or ch.* == '\\') {
+        ch.* = '.';
+    };
+    return out;
 }
 
 /// Where a declaration starts after its doc comments
@@ -270,6 +312,26 @@ fn projectRunnables(server: *Server, ws: *Workspace, arena: Allocator, file: Fil
         try tops.append(arena, .{ .name = try arena.dupe(u8, s.name), .closure = try model.dependencyClosure(arena, &.{@intCast(i)}) });
     };
 
+    // The namespace of the file in its modules: the filters are qualified only when they agree
+    var file_prefix: ?[]const u8 = null;
+    var prefix_ok = true;
+    {
+        var it = modules.keyIterator();
+        while (it.next()) |m| {
+            const rf = model.modules[m.*].root_file orelse {
+                prefix_ok = false;
+                break;
+            };
+            const ns = try fileNamespace(arena, rf, path);
+            if (ns == null or (file_prefix != null and !std.mem.eql(u8, file_prefix.?, ns.?))) {
+                prefix_ok = false;
+                break;
+            }
+            file_prefix = ns;
+        }
+        if (!prefix_ok) file_prefix = null;
+    }
+
     var has_main_root = false;
     var test_steps: std.ArrayList([]const u8) = .empty;
     for (model.steps, 0..) |s, ci| {
@@ -299,7 +361,7 @@ fn projectRunnables(server: *Server, ws: *Workspace, arena: Allocator, file: Fil
     if (firstTest(found)) |first| for (test_steps.items) |name| {
         const args = try concat(arena, &.{ &.{ "build", name }, build_args });
         try c.add(try std.fmt.allocPrint(arena, "zig build {s}", .{name}), .@"test", first, .{ .program = zig, .args = args, .cwd = root, .env = env }, null);
-        if (has_filter_option) for (found) |e| if (e.filter) |filter| {
+        if (has_filter_option) for (found) |e| if (try qualified(arena, file_prefix, e)) |filter| {
             // The filter of the test replaces one configured in `build.args`: a repeated option is a list
             const filtered = try concat(arena, &.{ &.{ "build", name }, try withoutTestFilter(arena, build_args), &.{try std.fmt.allocPrint(arena, "-Dtest-filter={s}", .{filter})} });
             try c.add(try std.fmt.allocPrint(arena, "test {s} ({s})", .{ e.name.?, name }), .@"test", e, .{ .program = zig, .args = filtered, .cwd = root, .env = env }, null);
@@ -307,7 +369,9 @@ fn projectRunnables(server: *Server, ws: *Workspace, arena: Allocator, file: Fil
     };
     // A `main` that no executable has as its root, and tests that no step runs one by one, run
     // on the file itself when that compiles the same code
-    if (is_standalone) try fileRunnables(server, arena, path, root, found, !has_main_root, !has_filter_option or test_steps.items.len == 0, c);
+    // A file that a compilation of the project contains is not run on its own: `zig run` and
+    // `zig test` would use the default target and optimize mode, not the ones of that compilation
+    if (is_standalone and modules.count() == 0) try fileRunnables(server, arena, path, root, found, !has_main_root, !has_filter_option or test_steps.items.len == 0, c);
 }
 
 fn firstTest(found: []const Entry) ?Entry {
@@ -374,7 +438,7 @@ fn fileRunnables(server: *Server, arena: Allocator, path: []const u8, cwd: []con
         },
         .@"test" => if (tests) {
             const program = try debugBinary(arena, env, path, try std.fmt.allocPrint(arena, "test-{s}", .{base}));
-            if (e.filter) |filter| {
+            if (try qualified(arena, base, e)) |filter| {
                 try c.add(try std.fmt.allocPrint(arena, "test {s}", .{e.name.?}), .@"test", e, .{ .program = zig, .args = try concat(arena, &.{&.{ "test", path, "--test-filter", filter }}), .cwd = cwd, .env = vars }, if (program) |p| .{
                     .build = .{ .program = zig, .args = try concat(arena, &.{&.{ "test", path, "--test-filter", filter, "--test-no-exec", try std.fmt.allocPrint(arena, "-femit-bin={s}", .{p}) }}), .cwd = cwd, .env = vars },
                     .program = p,
