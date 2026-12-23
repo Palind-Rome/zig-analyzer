@@ -2207,7 +2207,8 @@ const Evaluator = struct {
                             const array_ty = try ip.get(.{ .array_type = .{ .len = init.fields.len, .child = p.child, .sentinel = p.sentinel } });
                             const array = try ev.eval(f, e, array_ty);
                             const frozen = try ev.freeze(array) orelse return error.Abort;
-                            return Val.of(t, try ev.pointerTo(t, frozen, null));
+                            const array_ptr = try ip.ptrTo(array_ty, .one, true);
+                            return Val.of(t, try ev.pointerTo(array_ptr, frozen, null));
                         },
                         .literal => |text| {
                             const s = try Body.stringLiteralValue(ev.a, text) orelse return error.Abort;
@@ -2220,7 +2221,8 @@ const Evaluator = struct {
                             const zero = try ip.get(.{ .int_value = .{ .ty = .u8_type, .value = 0 } });
                             const array_ty = try ip.get(.{ .array_type = .{ .len = s.len, .child = .u8_type, .sentinel = zero } });
                             const array = try ip.get(.{ .bytes = .{ .ty = array_ty, .bytes = s } });
-                            return Val.of(t, try ev.pointerTo(t, array, null));
+                            const array_ptr = try ip.ptrTo(array_ty, .one, true);
+                            return Val.of(t, try ev.pointerTo(array_ptr, array, null));
                         },
                         else => {},
                     }
@@ -5009,26 +5011,12 @@ const Evaluator = struct {
             },
             else => {},
         }
-        const xa = try ev.freezeZonField(a, ty);
-        const xb = try ev.freezeZonField(b, ty);
-        if (xa == xb) return true;
-        const same = try ev.compare(.equal_equal, Val.of(ty, xa), Val.of(ty, xb));
-        return (try ev.condition(same)).yes;
-    }
-
-    /// Freezes a field value in the type the field has: coercion of a string literal to a slice
-    /// retags the value without interning it again, while equality of comptime fields compares
-    /// values of the field type.
-    fn freezeZonField(ev: *Evaluator, v: Val, ty: Index) EvalError!Index {
-        const x = try ev.freeze(v) orelse return error.Abort;
-        // A non-null optional is represented by its payload.
-        const value_ty = switch (ev.ip.key(ty)) {
-            .optional_type => |child| child,
-            else => ty,
-        };
-        const actual = value.typeOfValue(ev.ip, x);
-        if (actual == value_ty) return x;
-        return (try value.arrayPtrAsSlice(ev.ip, .{ .ty = actual, .val = x }, value_ty)) orelse x;
+        const xa = try ev.freeze(a) orelse return error.Abort;
+        const xb = try ev.freeze(b) orelse return error.Abort;
+        // The compiler compares the values stored in comptime fields by their interned
+        // identity, not by `==`: signed zeroes and pointers to different arrays differ even
+        // when their numeric values or bytes compare equal.
+        return xa == xb;
     }
 
     /// `.{ ... }` without a result type: a tuple or an anonymous struct

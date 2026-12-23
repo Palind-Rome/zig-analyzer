@@ -14489,6 +14489,10 @@ test "@import of a typed zon file checks comptime field defaults" {
     _ = try w.add("/p/invalid_opt_string.zon", ".{ .name = \"ho\" }");
     _ = try w.add("/p/valid_nested.zon", ".{ .inner = .{ .count = 2, .flag = true } }");
     _ = try w.add("/p/invalid_nested.zon", ".{ .inner = .{ .count = 3, .flag = true } }");
+    _ = try w.add("/p/valid_nested_string.zon", ".{ .inner = .{ .name = \"hi\" } }");
+    _ = try w.add("/p/positional_nested_string.zon", ".{ .inner = .{ .name = .{ 104, 105 } } }");
+    _ = try w.add("/p/pos_zero.zon", ".{ .x = 0.0 }");
+    _ = try w.add("/p/neg_zero.zon", ".{ .x = -0.0 }");
     const src =
         \\const Cfg = struct { comptime flag: bool = true };
         \\const valid_cfg: Cfg = @import("valid.zon");
@@ -14508,6 +14512,16 @@ test "@import of a typed zon file checks comptime field defaults" {
         \\const NestedCfg = struct { comptime inner: Inner = .{ .count = 2, .flag = true } };
         \\const valid_nested_cfg: NestedCfg = @import("valid_nested.zon");
         \\const invalid_nested_cfg: NestedCfg = @import("invalid_nested.zon");
+        \\const InnerString = struct { name: []const u8 };
+        \\const NestedStringCfg = struct { comptime inner: InnerString = .{ .name = "hi" } };
+        \\const valid_nested_string_cfg: NestedStringCfg = @import("valid_nested_string.zon");
+        \\const positional_nested_string_cfg: NestedStringCfg = @import("positional_nested_string.zon");
+        \\const PosZeroCfg = struct { comptime x: f32 = 0.0 };
+        \\const NegZeroCfg = struct { comptime x: f32 = -0.0 };
+        \\const pos_zero_pos_cfg: PosZeroCfg = @import("pos_zero.zon");
+        \\const neg_zero_pos_cfg: PosZeroCfg = @import("neg_zero.zon");
+        \\const pos_zero_neg_cfg: NegZeroCfg = @import("pos_zero.zon");
+        \\const neg_zero_neg_cfg: NegZeroCfg = @import("neg_zero.zon");
         \\const valid_flag = valid_cfg.flag;
         \\const invalid_flag = invalid_cfg.flag;
         \\const valid_first = valid_tuple[0];
@@ -14522,6 +14536,12 @@ test "@import of a typed zon file checks comptime field defaults" {
         \\const invalid_opt_name_len = invalid_opt_string_cfg.name.?.len;
         \\const valid_nested_count = valid_nested_cfg.inner.count;
         \\const invalid_nested_count = invalid_nested_cfg.inner.count;
+        \\const valid_nested_string_len = valid_nested_string_cfg.inner.name.len;
+        \\const positional_nested_string_len = positional_nested_string_cfg.inner.name.len;
+        \\const pos_zero_pos_value = pos_zero_pos_cfg.x;
+        \\const neg_zero_pos_value = neg_zero_pos_cfg.x;
+        \\const pos_zero_neg_value = pos_zero_neg_cfg.x;
+        \\const neg_zero_neg_value = neg_zero_neg_cfg.x;
     ;
     const f = try w.add("/p/main.zig", src);
     const cases = [_]struct { []const u8, []const u8 }{
@@ -14540,6 +14560,12 @@ test "@import of a typed zon file checks comptime field defaults" {
         .{ "invalid_opt_name_len", "usize" },
         .{ "valid_nested_count", "u8 = 2" },
         .{ "invalid_nested_count", "u8" },
+        .{ "valid_nested_string_len", "usize = 2" },
+        .{ "positional_nested_string_len", "usize" },
+        .{ "pos_zero_pos_value", "f32 = 0" },
+        .{ "neg_zero_pos_value", "f32" },
+        .{ "pos_zero_neg_value", "f32" },
+        .{ "neg_zero_neg_value", "f32 = -0" },
     };
     for (cases) |c| {
         testing.expectEqualStrings(c[1], try typeAt(&w, f.file, src, c[0], 0)) catch |err| {
