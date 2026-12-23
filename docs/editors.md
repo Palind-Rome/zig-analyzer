@@ -228,8 +228,9 @@ Install [`zig-mode`](https://melpa.org/#/zig-mode) (covers `.zig` and `.zon`) or
 from MELPA. The package uses the release installed by **M-x zig-analyzer-install-server**, else
 `zig-analyzer` in `PATH`; set `zig-analyzer-executable` to use another server. The install command
 checks the release's minisign signature and SHA-256 and needs `minisign`, `curl`, and `tar`.
-`M-x zig-analyzer-status`, `zig-analyzer-file-status`, `zig-analyzer-syntax-tree`,
-`zig-analyzer-module-graph`, and `zig-analyzer-reload-workspace` show the server's answers.
+`M-x zig-analyzer-status`, `zig-analyzer-file-status`, `zig-analyzer-packages`,
+`zig-analyzer-syntax-tree`, and `zig-analyzer-module-graph` show the server's answers, and
+`zig-analyzer-reload-workspace` reruns `build.zig`.
 
 Without the package, Eglot needs this configuration. Current Eglot versions have a built-in entry
 that starts ZLS for these modes; `add-to-list` puts the zig-analyzer entry first:

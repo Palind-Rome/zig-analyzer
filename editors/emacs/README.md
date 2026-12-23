@@ -65,11 +65,11 @@ server built from source:
 ```
 
 **M-x zig-analyzer-install-server** asks for the latest release or a tag such as `v0.1.1`, and for
-the `ReleaseSafe` or `ReleaseFast` build. It downloads the release into
-`zig-analyzer-install-directory`, checks the minisign signature of `SHA256SUMS` with
+the `ReleaseSafe` or `ReleaseFast` build. It downloads the release from
+`https://releases.zig-analyzer.dev` into `zig-analyzer-install-directory`, checks the minisign signature of `SHA256SUMS` with
 `zig-analyzer-public-key`, checks that the signature names the release, and checks the SHA-256 of
 the archive before unpacking it. It then restarts the server of the current buffer with the new
-release when `zig-analyzer-executable` is nil. The package downloads nothing on its own; only the
+release when `zig-analyzer-executable` is nil. The package installs nothing on its own; only the
 install command does. Releases go to `zig-analyzer-install-directory`
 (`~/.local/share/emacs/zig-analyzer` by default, or
 `%LOCALAPPDATA%\emacs\zig-analyzer` on Windows).
@@ -78,6 +78,14 @@ Set `zig-analyzer-minisign-executable` to nil to install without checking the si
 SHA-256 is checked, with a warning). You can also install the server from a
 [release](https://github.com/jinzhongjia/zig-analyzer/releases), Homebrew, the AUR, or Scoop, as
 described in the repository README.
+
+## Updates
+
+A few seconds after the first server starts, the package reads the release metadata
+(`https://releases.zig-analyzer.dev/metadata.json`) once per session and reports a newer release
+in the echo area, with **M-x zig-analyzer-install-server** as the way to get it. It never installs
+anything by itself. A failed check is silent; **M-x zig-analyzer-check-for-updates** checks at any
+time. Set `zig-analyzer-check-updates` to nil to turn the automatic check off.
 
 ## Settings
 
@@ -97,9 +105,14 @@ in the project root takes precedence over these settings.
 
 ## Commands
 
-`M-x zig-analyzer-status`, `zig-analyzer-file-status`, `zig-analyzer-syntax-tree`, and
-`zig-analyzer-module-graph` open a view with the server's answer; `q` closes it.
+`M-x zig-analyzer-status` (queries and memory), `zig-analyzer-file-status` (how the server treats
+the current file), `zig-analyzer-packages` (the `build.zig.zon` of each workspace root and its
+dependencies), `zig-analyzer-syntax-tree`, and `zig-analyzer-module-graph` open a view of the
+server's answer. In a view, `RET` follows the line at point to its file, module, or source range;
+in the syntax tree, the range of the node at point is highlighted in the source buffer. `g`
+requests the view again and `q` closes it.
 `zig-analyzer-install-server` downloads and installs a checked release,
+`zig-analyzer-check-for-updates` checks for a newer release,
 `zig-analyzer-reload-workspace` reruns `build.zig` and reloads the projects,
 `zig-analyzer-restart` restarts the server, and `zig-analyzer-show-log` opens the Eglot events
 buffer, or the lsp-mode log buffer (`*lsp-log*`, or the server's I/O log when `lsp-log-io` is

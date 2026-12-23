@@ -60,6 +60,10 @@
 (defvar lsp-log-io)
 (defvar lsp-response-timeout)
 
+(declare-function lsp--workspace-root "lsp-mode" (workspace))
+(declare-function lsp--session-workspaces "lsp-mode" (session))
+(declare-function lsp-session "lsp-mode" ())
+
 (defgroup zig-analyzer nil
   "Zig language server integration."
   :group 'languages
@@ -90,8 +94,9 @@ release in use."
   :group 'zig-analyzer)
 
 (defcustom zig-analyzer-releases-url
-  "https://github.com/jinzhongjia/zig-analyzer/releases"
-  "Release page that `zig-analyzer-install-server' downloads from."
+  "https://releases.zig-analyzer.dev"
+  "Release server that `zig-analyzer-install-server' downloads from.
+It serves `latest/download/<file>' and `download/<tag>/<file>'."
   :type 'string
   :group 'zig-analyzer)
 
@@ -309,6 +314,7 @@ SETTINGS is a plist as in `zig-analyzer-settings'."
 (defun zig-analyzer--lsp-unregister ()
   "Remove the lsp-mode client and settings registered by this package."
   (zig-analyzer--lsp-unregister-settings)
+  (remove-hook 'lsp-after-initialize-hook #'zig-analyzer--schedule-lsp-update-check)
   (when (and (boundp 'lsp-clients) (hash-table-p lsp-clients))
     (dolist (id zig-analyzer--lsp-server-ids)
       (remhash id lsp-clients))))
@@ -319,6 +325,7 @@ SETTINGS is a plist as in `zig-analyzer-settings'."
     (setq eglot-server-programs
           (delete zig-analyzer--registered-program eglot-server-programs))
     (setq zig-analyzer--registered-program nil))
+  (remove-hook 'eglot-connect-hook #'zig-analyzer--schedule-update-check)
   (setq-default eglot-workspace-configuration
                 (zig-analyzer--without-workspace-configuration
                  (default-value 'eglot-workspace-configuration))))
@@ -333,6 +340,7 @@ SETTINGS is a plist as in `zig-analyzer-settings'."
   (setq eglot-server-programs
         (cons zig-analyzer--registered-program eglot-server-programs))
   (add-to-list 'project-find-functions #'zig-analyzer--project)
+  (add-hook 'eglot-connect-hook #'zig-analyzer--schedule-update-check)
   (setq-default eglot-workspace-configuration
                 (zig-analyzer--workspace-configuration
                  (default-value 'eglot-workspace-configuration)
@@ -342,6 +350,7 @@ SETTINGS is a plist as in `zig-analyzer-settings'."
   "Register zig-analyzer with lsp-mode."
   (zig-analyzer--lsp-register-settings)
   (lsp-register-client (zig-analyzer--lsp-client))
+  (add-hook 'lsp-after-initialize-hook #'zig-analyzer--schedule-lsp-update-check)
   (add-to-list 'project-find-functions #'zig-analyzer--project))
 
 (defun zig-analyzer--hook-present-p (hook function)
@@ -424,19 +433,65 @@ When enabled, register zig-analyzer with `zig-analyzer-client' and start it in
     (zig-analyzer--remove-startup-hooks)
     (zig-analyzer--unregister)))
 
+(defvar-local zig-analyzer--view-server nil
+  "The server whose answer this view shows.")
+
+(defun zig-analyzer--lsp-workspace-p (target)
+  "Return non-nil when TARGET is an lsp-mode workspace, as `(lsp . WORKSPACE)'."
+  (eq (car-safe target) 'lsp))
+
 (defun zig-analyzer--current-server ()
-  "Return the Eglot server that serves the current buffer."
+  "Return the Eglot server that serves the current buffer.
+In a view, that is the server whose answer it shows."
   (or (eglot-current-server)
+      (and zig-analyzer--view-server
+           (not (zig-analyzer--lsp-workspace-p zig-analyzer--view-server))
+           (jsonrpc-running-p zig-analyzer--view-server)
+           zig-analyzer--view-server)
       (user-error "No zig-analyzer server for this buffer; start Eglot in a Zig buffer")))
+
+(defun zig-analyzer--client-target ()
+  "Return the lsp-mode workspace, as `(lsp . WORKSPACE)', or Eglot server.
+In a view, that is the server or workspace whose answer it shows."
+  (or (when-let* ((workspace (zig-analyzer--lsp-workspace)))
+        (cons 'lsp workspace))
+      (and zig-analyzer--view-server
+           (zig-analyzer--lsp-workspace-p zig-analyzer--view-server)
+           (memq (cdr zig-analyzer--view-server)
+                 (lsp--session-workspaces (lsp-session)))
+           zig-analyzer--view-server)
+      (zig-analyzer--current-server)))
+
+(defun zig-analyzer--plist-data (value)
+  "Return VALUE with its hash tables as plists, as `jsonrpc' answers.
+lsp-mode answers with hash tables unless it was built to use plists."
+  (cond
+   ((hash-table-p value)
+    (let (plist)
+      (maphash (lambda (key item)
+                 (setq plist (cons (zig-analyzer--plist-data item)
+                                   (cons (if (keywordp key) key
+                                           (intern (format ":%s" key)))
+                                         plist))))
+               value)
+      (nreverse plist)))
+   ((vectorp value) (vconcat (mapcar #'zig-analyzer--plist-data value)))
+   ((consp value) (mapcar #'zig-analyzer--plist-data value))
+   (t value)))
+
+(defun zig-analyzer--request-to (target method params)
+  "Send METHOD (a keyword) with PARAMS to TARGET, a server or workspace."
+  (if (zig-analyzer--lsp-workspace-p target)
+      (let ((lsp-response-timeout zig-analyzer-request-timeout)
+            (lsp--cur-workspace (cdr target)))
+        (zig-analyzer--plist-data
+         (lsp-request (substring (symbol-name method) 1) params)))
+    (jsonrpc-request target method params
+                     :timeout zig-analyzer-request-timeout)))
 
 (defun zig-analyzer--request (method params)
   "Send METHOD (a keyword) with PARAMS to the current zig-analyzer server."
-  (if-let* ((workspace (zig-analyzer--lsp-workspace)))
-      (let ((lsp-response-timeout zig-analyzer-request-timeout)
-            (lsp--cur-workspace workspace))
-        (lsp-request (substring (symbol-name method) 1) params))
-    (jsonrpc-request (zig-analyzer--current-server) method params
-                     :timeout zig-analyzer-request-timeout)))
+  (zig-analyzer--request-to (zig-analyzer--client-target) method params))
 
 (declare-function eglot--path-to-uri "eglot" (path))
 
@@ -683,9 +738,15 @@ See `zig-analyzer-install-server'."
 
 (defun zig-analyzer--restart-server (server buffer)
   "Restart SERVER, with the server program of BUFFER's project."
-  (eglot-shutdown server nil 5)
-  (with-current-buffer buffer
-    (apply #'eglot--connect (eglot--guess-contact))))
+  ;; A view is not managed by the server: reconnect from a Zig buffer, and
+  ;; before shutting the server down, so a failure leaves it running.
+  (let ((source (if (memq buffer (eglot--managed-buffers server))
+                    buffer
+                  (or (car (eglot--managed-buffers server))
+                      (user-error "No Zig buffer of this server to restart from")))))
+    (eglot-shutdown server nil 5)
+    (with-current-buffer source
+      (apply #'eglot--connect (eglot--guess-contact)))))
 
 ;;;###autoload
 (defun zig-analyzer-install-server (&optional version optimize)
@@ -728,66 +789,824 @@ a non-nil `zig-analyzer-executable' stays in use instead."
         (message "zig-analyzer: new Zig buffers use the installed release")))
       installed)))
 
-(defun zig-analyzer--encode-json (value)
-  "Return VALUE encoded as a JSON string."
-  (condition-case nil
-      (json-serialize value :null-object nil :false-object :json-false)
-    (error (json-encode value))))
+;;; Views
 
-(defun zig-analyzer--display (name result)
-  "Show RESULT in a `special-mode' buffer named after NAME."
-  (let ((buffer (get-buffer-create (format "*zig-analyzer %s*" name))))
+;; The results of the server's inspection requests, rendered as text: each line
+;; can lead to a file, a module, or a byte range of the source file (RET follows
+;; it).  In the syntax tree, the range of the node at point is highlighted in the
+;; source buffer.  The layout is the same as in the other editor integrations.
+
+(defconst zig-analyzer--view-faces
+  '((type . font-lock-type-face)
+    (token . font-lock-variable-name-face)
+    (string . font-lock-string-face)
+    (comment . font-lock-comment-face)
+    (number . font-lock-constant-face)
+    (title . bold)
+    (label . font-lock-keyword-face)
+    (path . font-lock-function-name-face)
+    (error . error))
+  "Faces of the styles of view text.")
+
+(defconst zig-analyzer--std-module 4294967295
+  "The module index of the standard library in `moduleGraph' imports.")
+
+(defvar-local zig-analyzer--view-source nil
+  "The buffer whose byte ranges the lines of this view lead to.")
+
+(defvar-local zig-analyzer--view-modules nil
+  "Alist of module index to the position of its line in this view.")
+
+(defvar-local zig-analyzer--view-refresh nil
+  "Function that requests and renders this view again.")
+
+(defvar-local zig-analyzer--view-overlay nil
+  "The overlay in the source buffer that shows the range of the line at point.")
+
+(defun zig-analyzer--true-p (value)
+  "Return non-nil when the JSON VALUE is true."
+  (and value (not (eq value :json-false))))
+
+(defun zig-analyzer--nonempty-p (value)
+  "Return non-nil when VALUE is a non-empty string."
+  (and (stringp value) (not (string-empty-p value))))
+
+(defun zig-analyzer--list (value)
+  "Return the JSON array VALUE as a list."
+  (append value nil))
+
+(defun zig-analyzer--bytes (n)
+  "Return the byte count N in binary units."
+  (let ((units ["B" "KiB" "MiB" "GiB" "TiB"])
+        (i 0)
+        (n (float n)))
+    (while (and (>= n 1024) (< i (1- (length units))))
+      (setq n (/ n 1024) i (1+ i)))
+    (if (= i 0)
+        (format "%d B" n)
+      (format "%.1f %s" n (aref units i)))))
+
+(defun zig-analyzer--view-path (path)
+  "Return PATH relative to the view's directory when it is inside it."
+  (let ((relative (file-relative-name path)))
+    (if (or (file-name-absolute-p relative)
+            (string-prefix-p "../" relative)
+            (member relative '("." "./")))
+        (abbreviate-file-name path)
+      relative)))
+
+(defun zig-analyzer--view-line (chunks &optional target)
+  "Insert a line of CHUNKS leading to TARGET.
+A chunk is a string or (TEXT . STYLE), STYLE a key of
+`zig-analyzer--view-faces' or nil."
+  (let ((start (point)))
+    (dolist (chunk chunks)
+      (if (stringp chunk)
+          (insert chunk)
+        (let ((face (alist-get (cdr chunk) zig-analyzer--view-faces)))
+          (insert (if face
+                      (propertize (car chunk) 'font-lock-face face)
+                    (car chunk))))))
+    (insert "\n")
+    (when target
+      (put-text-property start (point) 'zig-analyzer-target target))))
+
+(defun zig-analyzer--view-value (chunks &optional target)
+  "Return a field value line of CHUNKS leading to TARGET."
+  (cons chunks target))
+
+(defun zig-analyzer--view-fields (items)
+  "Insert aligned `label value' lines for ITEMS, a list of (LABEL . VALUE).
+VALUE is a string, or a list of `zig-analyzer--view-value' lines."
+  (let ((width (apply #'max (mapcar (lambda (item) (length (car item))) items))))
+    (dolist (item items)
+      (let ((values (if (stringp (cdr item))
+                        (list (zig-analyzer--view-value (list (cdr item))))
+                      (cdr item))))
+        (unless values
+          (setq values (list (zig-analyzer--view-value
+                              (list (cons "none" 'comment))))))
+        (cl-loop for value in values
+                 for i from 0
+                 do (let ((label (if (= i 0) (car item) "")))
+                      (zig-analyzer--view-line
+                       (append (list (cons label 'label)
+                                     (make-string (+ (- width (length label)) 2) ?\s))
+                               (car value))
+                       (cdr value))))))))
+
+(defun zig-analyzer--view-table (rows indent &optional styles targets)
+  "Insert ROWS (lists of cells) as columns; the first row is the header.
+A column whose cells below the header all start with a number is aligned to
+the right.  STYLES is the style of each column, TARGETS the target of each
+row, both lists, and INDENT starts each line."
+  (let* ((columns (apply #'max (mapcar #'length rows)))
+         (widths (make-vector columns 0))
+         (numeric (make-vector columns 'unknown)))
+    (cl-loop for row in rows
+             for r from 0
+             do (cl-loop for cell in row
+                         for i from 0
+                         do (aset widths i (max (aref widths i) (string-width cell)))
+                         (when (> r 0)
+                           (if (string-match-p "\\`-?[0-9]" cell)
+                               (when (eq (aref numeric i) 'unknown)
+                                 (aset numeric i 'yes))
+                             (aset numeric i 'no)))))
+    (cl-loop for row in rows
+             for r from 0
+             do (let ((chunks (list indent)))
+                  (cl-loop for cell in row
+                           for i from 0
+                           do (let ((pad (make-string (- (aref widths i) (string-width cell)) ?\s))
+                                    (right (eq (aref numeric i) 'yes)))
+                                (when (> i 0) (push "  " chunks))
+                                (when right (push pad chunks))
+                                (push (cons cell (if (= r 0) 'title (nth i styles))) chunks)
+                                (when (and (not right) (< i (1- (length row))))
+                                  (push pad chunks))))
+                  (zig-analyzer--view-line (nreverse chunks) (nth r targets))))))
+
+(defun zig-analyzer--render-syntax-tree (result)
+  "Insert the syntax tree RESULT, the server's text form."
+  (dolist (line (split-string (if (stringp result) result "") "\n" t))
+    (cond
+     ((string-match "\\`error@\\([0-9]+\\): \\(.*\\)\\'" line)
+      (let ((at (string-to-number (match-string 1 line))))
+        (zig-analyzer--view-line
+         (list '("error" . error) (cons (concat "@" (match-string 1 line)) 'comment)
+               ": " (cons (match-string 2 line) 'error))
+         (list :range at at))))
+     ((string-match "\\`\\([ \t]*\\)\\([[:alnum:]_]+\\)@\\([0-9]+\\)\\.\\.\\([0-9]+\\)\\(.*\\)\\'" line)
+      (let ((kind (match-string 2 line))
+            (start (match-string 3 line))
+            (end (match-string 4 line))
+            (rest (match-string 5 line)))
+        (zig-analyzer--view-line
+         (list (match-string 1 line)
+               (cons kind (cond ((equal kind "error_node") 'error)
+                                ((not (string-empty-p rest)) 'token)
+                                (t 'type)))
+               (cons (format "@%s..%s" start end) 'comment)
+               (cons rest 'string))
+         (list :range (string-to-number start) (string-to-number end)))))
+     ;; A token without a range (servers before token ranges)
+     ((string-match "\\`\\([ \t]*\\)\\([[:alnum:]_]+\\)\\( .*\\)\\'" line)
+      (zig-analyzer--view-line
+       (list (match-string 1 line) (cons (match-string 2 line) 'token)
+             (cons (match-string 3 line) 'string))))
+     (t (zig-analyzer--view-line (list line))))))
+
+(defun zig-analyzer--render-module-graph (result)
+  "Insert the module graph RESULT."
+  (let* ((std (plist-get result :std_root))
+         (std-target (and (zig-analyzer--nonempty-p std) (list :file std)))
+         (modules (vconcat (plist-get result :modules)))
+         (name (lambda (i)
+                 (let ((m (and (< i (length modules)) (aref modules i))))
+                   (cond ((null m) "unknown")
+                         ((zig-analyzer--nonempty-p (plist-get m :root))
+                          (zig-analyzer--view-path (plist-get m :root)))
+                         (t "(generated, path not known yet)"))))))
+    (zig-analyzer--view-line
+     (list '("std" . title) "  "
+           (if std-target
+               (cons (zig-analyzer--view-path std) 'path)
+             '("unknown" . comment)))
+     std-target)
+    (cl-loop
+     for m across modules
+     for i from 0
+     do (let ((root (plist-get m :root))
+              (files (plist-get m :files)))
+          (zig-analyzer--view-line (list ""))
+          (push (cons i (point)) zig-analyzer--view-modules)
+          (zig-analyzer--view-line
+           (list (cons (format "[%d]" i) 'number) " "
+                 (cons (funcall name i) (if (zig-analyzer--nonempty-p root) 'path 'comment))
+                 "  " (cons (format "%d file%s" files (if (= files 1) "" "s")) 'comment))
+           (and (zig-analyzer--nonempty-p root) (list :file root)))
+          (when (zig-analyzer--nonempty-p (plist-get m :builtin))
+            (zig-analyzer--view-line
+             (list "    " '("builtin" . label) " "
+                   (cons (zig-analyzer--view-path (plist-get m :builtin)) 'path))
+             (list :file (plist-get m :builtin))))
+          (dolist (import (sort (zig-analyzer--list (plist-get m :imports))
+                                (lambda (a b) (string< (plist-get a :name) (plist-get b :name)))))
+            (let ((module (plist-get import :module))
+                  (head (list "    " '("import" . label) " "
+                              (cons (plist-get import :name) 'token) '(" → " . comment))))
+              (if (eql module zig-analyzer--std-module)
+                  (zig-analyzer--view-line (append head '(("std" . title))) std-target)
+                (zig-analyzer--view-line
+                 (append head (list (cons (format "[%d]" module) 'number) " "
+                                    (funcall name module)))
+                 (list :module module)))))))))
+
+(defun zig-analyzer--render-file-status (result)
+  "Insert the file status RESULT, nil when the server does not know the file."
+  (if (null result)
+      (zig-analyzer--view-line
+       (list (cons "zig-analyzer does not know this file" 'comment)))
+    (zig-analyzer--render-file-status-fields result)))
+
+(defun zig-analyzer--render-file-status-fields (result)
+  "Insert the fields of the file status RESULT."
+  (zig-analyzer--view-fields
+   (list
+    (cons "File" (list (zig-analyzer--view-value
+                        (list (cons (zig-analyzer--view-path (plist-get result :path)) 'path))
+                        (list :file (plist-get result :path)))))
+    (cons "Origin" (format "%s" (plist-get result :origin)))
+    (cons "Context" (format "%s" (plist-get result :context)))
+    (cons "Open" (if (zig-analyzer--true-p (plist-get result :open)) "yes" "no"))
+    (cons "Modules"
+          (mapcar (lambda (m)
+                    (cond ((equal m "")
+                           (zig-analyzer--view-value
+                            (list '("(generated, path not known yet)" . comment))))
+                          ((equal m "std")
+                           (zig-analyzer--view-value (list '("std" . path))))
+                          (t (zig-analyzer--view-value
+                              (list (cons (zig-analyzer--view-path m) 'path))
+                              (list :file m)))))
+                  (zig-analyzer--list (plist-get result :modules))))
+    (cons "Projects"
+          (mapcar (lambda (p)
+                    (let ((build (plist-get p :last_build)))
+                      (zig-analyzer--view-value
+                       (list (cons (zig-analyzer--view-path (plist-get p :root)) 'path) "  "
+                             (cons (if build
+                                       (format "last build %s: %d files, %d diagnostics"
+                                               (format-time-string
+                                                "%Y-%m-%d %H:%M:%S"
+                                                (/ (plist-get build :at_ms) 1000))
+                                               (plist-get build :files)
+                                               (plist-get build :diagnostics))
+                                     "no build yet")
+                                   'comment)))))
+                  (zig-analyzer--list (plist-get result :projects))))
+    (cons "Single-file roots"
+          (mapcar (lambda (r)
+                    (zig-analyzer--view-value
+                     (list (cons (zig-analyzer--view-path r) 'path)) (list :file r)))
+                  (zig-analyzer--list (plist-get result :single_file_roots)))))))
+
+(defun zig-analyzer--render-packages (result)
+  "Insert the packages RESULT: the `build.zig.zon' of each workspace root."
+  (let ((projects (zig-analyzer--list (plist-get result :projects))))
+    (if (null projects)
+        (zig-analyzer--view-line (list '("No workspace root has a build.zig.zon" . comment)))
+      (cl-loop
+       for p in projects
+       for i from 1
+       do (let ((manifest (plist-get p :manifest))
+                (paths (zig-analyzer--list (plist-get p :paths)))
+                (deps (zig-analyzer--list (plist-get p :dependencies))))
+            (when (> i 1) (zig-analyzer--view-line (list "")))
+            (zig-analyzer--view-line
+             (list (cons (format "[%d]" i) 'number) " "
+                   (cons (zig-analyzer--view-path (plist-get p :root)) 'path))
+             (list :file manifest))
+            (when (zig-analyzer--nonempty-p (plist-get p :parse_error))
+              (zig-analyzer--view-line (list "  " (cons (plist-get p :parse_error) 'error))))
+            (zig-analyzer--view-fields
+             (list
+              (cons "Manifest" (list (zig-analyzer--view-value
+                                      (list (cons (zig-analyzer--view-path manifest) 'path))
+                                      (list :file manifest))))
+              (cons "Name" (or (plist-get p :name) "none"))
+              (cons "Version" (or (plist-get p :version) "none"))
+              (cons "Fingerprint" (or (plist-get p :fingerprint) "none"))
+              (cons "Minimum Zig version" (or (plist-get p :minimum_zig_version) "none"))
+              (cons "Paths"
+                    (if (equal paths '(""))
+                        (list (zig-analyzer--view-value (list '("[every file]" . comment))))
+                      (mapcar (lambda (path)
+                                (zig-analyzer--view-value (list (cons path 'string))))
+                              paths)))))
+            (zig-analyzer--view-line (list ""))
+            (zig-analyzer--view-line
+             (list (cons (format "Dependencies [%d]:" (length deps)) 'title)))
+            (if (null deps)
+                (zig-analyzer--view-line (list "  " '("none" . comment)))
+              (let ((rows (list (list "Dependency" "Kind" "Source" "Hash" "Lazy" "State")))
+                    (targets (list nil)))
+                (dolist (d deps)
+                  (let ((exists (zig-analyzer--true-p (plist-get d :exists)))
+                        (lazy (plist-get d :lazy)))
+                    (push (list (plist-get d :name)
+                                (format "%s" (plist-get d :kind))
+                                (or (if (equal (plist-get d :kind) "url")
+                                        (plist-get d :url)
+                                      (plist-get d :path))
+                                    "")
+                                (or (plist-get d :hash) "-")
+                                (cond ((null lazy) "-")
+                                      ((zig-analyzer--true-p lazy) "yes")
+                                      (t "no"))
+                                (cond ((not exists) "missing")
+                                      ((plist-get d :build_zig) "present")
+                                      (t "no build.zig")))
+                          rows)
+                    (push (cond ((plist-get d :manifest) (list :file (plist-get d :manifest)))
+                                ((plist-get d :build_zig) (list :file (plist-get d :build_zig)))
+                                ((and exists (plist-get d :root)) (list :file (plist-get d :root))))
+                          targets)))
+                (zig-analyzer--view-table
+                 (nreverse rows) "  " '(token type string string comment comment)
+                 (nreverse targets)))))))))
+
+(defun zig-analyzer--render-status (result)
+  "Insert the server status RESULT."
+  (let ((causes (plist-get result :incomplete_causes))
+        (allocator (plist-get result :allocator))
+        (max-rss (plist-get result :max_rss_kb))
+        (heap (plist-get result :heap_bytes))
+        (numbers (lambda (v) (mapconcat #'number-to-string (zig-analyzer--list v) " "))))
+    (zig-analyzer--view-fields
+     (list
+      (cons "Version" (or (plist-get result :version) "unknown"))
+      (cons "Revision" (format "%s" (plist-get result :revision)))
+      (cons "Files" (format "%s" (plist-get result :files)))
+      (cons "Writes" (format "%s" (plist-get result :writes)))
+      (cons "Deep verifications" (format "%s" (plist-get result :deep_verifications)))
+      (cons "Max RSS" (if (> max-rss 0) (zig-analyzer--bytes (* max-rss 1024)) "unknown"))
+      (cons "Heap" (if (> heap 0) (zig-analyzer--bytes heap) "not counted"))
+      (cons "InternPool" (format "%d items, %s" (plist-get result :intern_pool_items)
+                                 (zig-analyzer--bytes (plist-get result :intern_pool_bytes))))
+      (cons "Incomplete" (format "%d by cycles, %d by stack depth, %d by unavailable tools"
+                                 (or (plist-get causes :cycle) 0)
+                                 (or (plist-get causes :stack) 0)
+                                 (or (plist-get causes :unavailable) 0)))))
+    (when allocator
+      (let ((a (lambda (key) (zig-analyzer--bytes (plist-get allocator key)))))
+        (zig-analyzer--view-line (list ""))
+        (zig-analyzer--view-line (list '("Allocator" . title)))
+        (zig-analyzer--view-fields
+         (list
+          (cons "  Small" (format "%s (peak %s)" (funcall a :small) (funcall a :peak_small)))
+          (cons "  Resident" (funcall a :resident))
+          (cons "  Live slots" (funcall a :live_slots))
+          (cons "  Retained" (funcall a :retained))
+          (cons "  Returned" (funcall a :returned))
+          (cons "  Large" (funcall a :large))
+          (cons "  Segments" (format "%d (decommits %d, recommits %d)"
+                                     (plist-get allocator :segments)
+                                     (plist-get allocator :decommits)
+                                     (plist-get allocator :recommits)))
+          (cons "  Occupancy" (funcall numbers (plist-get allocator :occupancy)))))
+        (zig-analyzer--view-line (list ""))
+        (zig-analyzer--view-table
+         (cons (list "Size" "Pages" "Live" "Allocs" "Occupancy")
+               (mapcar (lambda (c)
+                         (list (number-to-string (plist-get c :size))
+                               (zig-analyzer--bytes (plist-get c :pages))
+                               (number-to-string (plist-get c :live))
+                               (number-to-string (plist-get c :allocs))
+                               (funcall numbers (plist-get c :occupancy))))
+                       (zig-analyzer--list (plist-get allocator :classes))))
+         "  ")))
+    (zig-analyzer--view-line (list ""))
+    (zig-analyzer--view-line (list '("Queries" . title) '(" (by total time)" . comment)))
+    (zig-analyzer--view-table
+     (cons (list "Query" "Runs" "Hits" "Cutoffs" "Total ms" "Self ms" "Max ms"
+                 "Memos" "Keys" "Bytes" "Deps" "Incomplete")
+           (mapcar (lambda (q)
+                     (list (plist-get q :name)
+                           (number-to-string (plist-get q :executions))
+                           (number-to-string (plist-get q :hits))
+                           (number-to-string (plist-get q :cutoffs))
+                           (format "%.2f" (plist-get q :total_ms))
+                           (format "%.2f" (plist-get q :self_ms))
+                           (format "%.2f" (plist-get q :max_ms))
+                           (number-to-string (plist-get q :memos))
+                           (number-to-string (plist-get q :keys))
+                           (zig-analyzer--bytes (plist-get q :bytes))
+                           (number-to-string (plist-get q :deps))
+                           (number-to-string (plist-get q :incomplete))))
+                   (sort (zig-analyzer--list (plist-get result :queries))
+                         (lambda (x y)
+                           (let ((tx (plist-get x :total_ms)) (ty (plist-get y :total_ms)))
+                             (if (/= tx ty) (> tx ty)
+                               (string< (plist-get x :name) (plist-get y :name))))))))
+     "  " '(token))))
+
+(defun zig-analyzer--render (kind result)
+  "Insert RESULT of the request KIND into the current buffer."
+  (pcase kind
+    ('syntaxTree (zig-analyzer--render-syntax-tree result))
+    ('moduleGraph (zig-analyzer--render-module-graph result))
+    ('fileStatus (zig-analyzer--render-file-status result))
+    ('packages (zig-analyzer--render-packages result))
+    ('status (zig-analyzer--render-status result))))
+
+(defun zig-analyzer--byte-position (offset)
+  "Return the position of the 0-based byte OFFSET in the current buffer."
+  (save-restriction
+    (widen)
+    (or (byte-to-position (1+ offset)) (point-max))))
+
+(defun zig-analyzer--view-clear-range ()
+  "Remove the range highlight of this view from its source buffer."
+  (when (overlayp zig-analyzer--view-overlay)
+    (delete-overlay zig-analyzer--view-overlay))
+  (setq zig-analyzer--view-overlay nil))
+
+(defun zig-analyzer--view-show-range ()
+  "Highlight the range of the line at point in the source buffer."
+  (zig-analyzer--view-clear-range)
+  (let ((target (get-text-property (point) 'zig-analyzer-target))
+        (source zig-analyzer--view-source))
+    (when (and (eq (car target) :range) (buffer-live-p source))
+      (let ((overlay (with-current-buffer source
+                       (make-overlay (zig-analyzer--byte-position (nth 1 target))
+                                     (zig-analyzer--byte-position (nth 2 target))))))
+        (overlay-put overlay 'face 'region)
+        (overlay-put overlay 'priority 100)
+        (setq zig-analyzer--view-overlay overlay)))))
+
+(defun zig-analyzer-view-follow ()
+  "Follow the line at point: open its file, go to its module, or to its range."
+  (interactive)
+  (let ((target (get-text-property (point) 'zig-analyzer-target)))
+    (pcase target
+      (`(:file ,file)
+       ;; The server reports paths on its own host: reopen them there.
+       (let ((remote (file-remote-p default-directory)))
+         (find-file-other-window
+          (if (and remote (not (file-remote-p file)))
+              (concat remote file)
+            file))))
+      (`(:module ,module)
+       (if-let* ((position (alist-get module zig-analyzer--view-modules)))
+           (goto-char position)
+         (message "zig-analyzer: module %d is not in the graph" module)))
+      (`(:range ,start ,_end)
+       (let ((source zig-analyzer--view-source))
+         (if (not (buffer-live-p source))
+             (message "zig-analyzer: the source buffer is gone")
+           (let ((position (with-current-buffer source
+                             (zig-analyzer--byte-position start))))
+             (pop-to-buffer source)
+             (when (or (< position (point-min)) (> position (point-max)))
+               (widen))
+             (goto-char position)))))
+      (_ (message "zig-analyzer: nothing to follow on this line")))))
+
+(defun zig-analyzer--view-revert (&rest _)
+  "Request and render this view again."
+  (when zig-analyzer--view-refresh
+    (funcall zig-analyzer--view-refresh)))
+
+(defun zig-analyzer-view-quit (&optional kill)
+  "Close this view and remove its range highlight from the source buffer.
+With prefix argument KILL, also kill the view buffer, like `quit-window'."
+  (interactive "P")
+  (zig-analyzer--view-clear-range)
+  (quit-window kill))
+
+(defvar zig-analyzer-view-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'zig-analyzer-view-follow)
+    (define-key map (kbd "q") #'zig-analyzer-view-quit)
+    map)
+  "Keymap of `zig-analyzer-view-mode'.")
+
+(define-derived-mode zig-analyzer-view-mode special-mode "zig-analyzer"
+  "Major mode of the views of zig-analyzer requests.
+\\<zig-analyzer-view-mode-map>\\[zig-analyzer-view-follow] follows the line at point, \
+\\[revert-buffer] requests the view again, and \\[quit-window] closes it."
+  (setq truncate-lines t)
+  (setq-local revert-buffer-function #'zig-analyzer--view-revert)
+  (add-hook 'post-command-hook #'zig-analyzer--view-show-range nil t)
+  (add-hook 'kill-buffer-hook #'zig-analyzer--view-clear-range nil t)
+  (add-hook 'quit-window-hook #'zig-analyzer--view-clear-range nil t))
+
+(defun zig-analyzer--target-live-p (target)
+  "Return non-nil when TARGET, a server or lsp-mode workspace, still runs."
+  (if (zig-analyzer--lsp-workspace-p target)
+      (and (featurep 'lsp-mode)
+           (memq (cdr target) (lsp--session-workspaces (lsp-session))))
+    (jsonrpc-running-p target)))
+
+(defun zig-analyzer--live-target (target)
+  "Return TARGET, or the server that replaced it after a restart.
+The replacement is the server of a Zig buffer in the same directory."
+  (or (and (zig-analyzer--target-live-p target) target)
+      (let ((directory default-directory))
+        (cl-some (lambda (buffer)
+                   (with-current-buffer buffer
+                     (and (derived-mode-p 'zig-mode 'zig-ts-mode)
+                          buffer-file-name
+                          (file-in-directory-p buffer-file-name directory)
+                          (ignore-errors (zig-analyzer--client-target)))))
+                 (buffer-list)))
+      (user-error "The zig-analyzer server of this view is gone; reopen the view")))
+
+(defun zig-analyzer--view-open (server kind title params &optional source)
+  "Request KIND from SERVER with PARAMS and render it in the view TITLE.
+SOURCE is the buffer the result describes.  Return the view buffer."
+  (let ((result (zig-analyzer--request-to
+                 server (intern (format ":zig-analyzer/%s" kind)) params))
+        (directory (or (ignore-errors
+                         (if (zig-analyzer--lsp-workspace-p server)
+                             (lsp--workspace-root (cdr server))
+                           (project-root (eglot--project server))))
+                       default-directory))
+        (buffer (get-buffer-create (format "*zig-analyzer %s*" title))))
     (with-current-buffer buffer
+      (unless (derived-mode-p 'zig-analyzer-view-mode)
+        (zig-analyzer-view-mode))
+      (zig-analyzer--view-clear-range)
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (cond
-         ((null result)
-          (insert "(no result)\n"))
-         ((stringp result)
-          (insert result)
-          (unless (bolp) (insert "\n")))
-         (t
-          (insert (zig-analyzer--encode-json result))
-          (goto-char (point-min))
-          (json-pretty-print-buffer)
-          (unless (bolp) (insert "\n"))))
-        (goto-char (point-min))
-        (special-mode)))
-    (pop-to-buffer buffer)))
+        (setq default-directory (file-name-as-directory (expand-file-name directory)))
+        (setq zig-analyzer--view-server server
+              zig-analyzer--view-source source
+              zig-analyzer--view-modules nil
+              zig-analyzer--view-refresh
+              (lambda ()
+                (zig-analyzer--view-open
+                 (zig-analyzer--live-target server) kind title params source)))
+        (zig-analyzer--render kind result)
+        (goto-char (point-min))))
+    buffer))
+
+(defun zig-analyzer--show (kind title &optional with-file)
+  "Show the view TITLE of the request KIND for the current server.
+With WITH-FILE, the request is about the current buffer's file."
+  (let* ((server (zig-analyzer--client-target))
+         (params (and with-file (zig-analyzer--text-document)))
+         (source (and (eq kind 'syntaxTree) (current-buffer))))
+    (pop-to-buffer (zig-analyzer--view-open server kind title params source))))
 
 ;;;###autoload
 (defun zig-analyzer-status ()
   "Show what the zig-analyzer server is doing."
   (interactive)
-  (zig-analyzer--display
-   "status"
-   (zig-analyzer--request :zig-analyzer/status nil)))
+  (zig-analyzer--show 'status "status"))
 
 ;;;###autoload
 (defun zig-analyzer-file-status ()
   "Show how zig-analyzer treats the current file."
   (interactive)
-  (zig-analyzer--display
-   "file status"
-   (zig-analyzer--request :zig-analyzer/fileStatus
-                          (zig-analyzer--text-document))))
+  (zig-analyzer--show 'fileStatus "file status" t))
+
+;;;###autoload
+(defun zig-analyzer-packages ()
+  "Show the `build.zig.zon' of each workspace root and its dependencies."
+  (interactive)
+  (zig-analyzer--show 'packages "packages"))
 
 ;;;###autoload
 (defun zig-analyzer-syntax-tree ()
   "Show the syntax tree of the current file."
   (interactive)
-  (zig-analyzer--display
-   "syntax tree"
-   (zig-analyzer--request :zig-analyzer/syntaxTree
-                          (zig-analyzer--text-document))))
+  (zig-analyzer--show 'syntaxTree "syntax tree" t))
 
 ;;;###autoload
 (defun zig-analyzer-module-graph ()
   "Show the module graph of the projects of the current server."
   (interactive)
-  (zig-analyzer--display
-   "module graph"
-   (zig-analyzer--request :zig-analyzer/moduleGraph nil)))
+  (zig-analyzer--show 'moduleGraph "module graph"))
+
+;;; Update check
+
+;; The metadata file of the server releases (see docs/features/update-check.md
+;; in the zig-analyzer repository): the package reads it to learn whether a
+;; newer release exists.  It never installs one; `zig-analyzer-install-server'
+;; is the user's choice.
+
+(defcustom zig-analyzer-check-updates t
+  "Whether to check for a newer server release after the server starts.
+The check reads the release metadata once per session, a few seconds after
+the first zig-analyzer server connects, and reports a newer release in the
+echo area.  `zig-analyzer-check-for-updates' checks on demand."
+  :type 'boolean
+  :group 'zig-analyzer)
+
+(defcustom zig-analyzer-update-url
+  "https://releases.zig-analyzer.dev/metadata.json"
+  "Release metadata that the update check reads."
+  :type 'string
+  :group 'zig-analyzer)
+
+(defvar zig-analyzer--update-prompted nil
+  "The release tags reported in this session.")
+
+(defvar zig-analyzer--update-checking nil
+  "Non-nil while an update check is in flight.")
+
+(defvar zig-analyzer--update-scheduled nil
+  "Non-nil once the automatic update check is scheduled.")
+
+(defun zig-analyzer--parse-version (version)
+  "Return (MAJOR MINOR PATCH PRE-RELEASE) of VERSION, or nil.
+A leading `v' and build metadata after `+' are ignored; PRE-RELEASE is the
+list of pre-release identifiers."
+  (let ((v (string-trim version))
+        pre)
+    (when (string-prefix-p "v" v)
+      (setq v (substring v 1)))
+    (when-let* ((plus (string-search "+" v)))
+      (setq v (substring v 0 plus)))
+    (when-let* ((dash (string-search "-" v)))
+      (setq pre (split-string (substring v (1+ dash)) "\\.")
+            v (substring v 0 dash)))
+    (when (string-match "\\`\\([0-9]+\\)\\.\\([0-9]+\\)\\.\\([0-9]+\\)\\'" v)
+      (list (string-to-number (match-string 1 v))
+            (string-to-number (match-string 2 v))
+            (string-to-number (match-string 3 v))
+            pre))))
+
+(defun zig-analyzer-compare-versions (a b)
+  "Compare the versions A and B as SemVer does.
+Return a negative number when A is older than B, 0 when they are equal, a
+positive number when A is newer, and nil when either is not a version.  A
+version with a pre-release (0.2.0-rc.1, 0.2.0-dev) is older than its
+release."
+  (let ((va (zig-analyzer--parse-version a))
+        (vb (zig-analyzer--parse-version b)))
+    (when (and va vb)
+      (or (cl-loop for x in va
+                   for y in vb
+                   repeat 3
+                   unless (= x y) return (if (< x y) -1 1))
+          (let ((pa (nth 3 va))
+                (pb (nth 3 vb)))
+            (cond
+             ((and (null pa) (null pb)) 0)
+             ((null pa) 1)
+             ((null pb) -1)
+             (t
+              (catch 'order
+                (while (or pa pb)
+                  (let ((x (pop pa))
+                        (y (pop pb)))
+                    (cond
+                     ((null x) (throw 'order -1))
+                     ((null y) (throw 'order 1)))
+                    (let ((xn (string-match-p "\\`[0-9]+\\'" x))
+                          (yn (string-match-p "\\`[0-9]+\\'" y)))
+                      (cond
+                       ((and xn yn)
+                        (let ((x (string-to-number x)) (y (string-to-number y)))
+                          (unless (= x y) (throw 'order (if (< x y) -1 1)))))
+                       ((or xn yn) (throw 'order (if xn -1 1)))
+                       ((not (equal x y)) (throw 'order (if (string< x y) -1 1)))))))
+                0))))))))
+
+(defun zig-analyzer--parse-metadata (body)
+  "Return the latest stable tag in the metadata BODY, or nil."
+  (let ((data (ignore-errors
+                (let ((json-object-type 'plist)
+                      (json-array-type 'list))
+                  (json-read-from-string body)))))
+    (when (and (listp data)
+               (eql (plist-get data :schema) 1)
+               (stringp (plist-get data :latest))
+               (string-match-p "\\`v[0-9]+\\.[0-9]+\\.[0-9]+[0-9A-Za-z.-]*\\'"
+                               (plist-get data :latest)))
+      (plist-get data :latest))))
+
+(defun zig-analyzer--fetch (url callback)
+  "Fetch URL with curl in the background and call CALLBACK with the body.
+CALLBACK gets nil when the download fails."
+  (let ((buffer (generate-new-buffer " *zig-analyzer update*"))
+        (errors (generate-new-buffer " *zig-analyzer update errors*")))
+    (condition-case nil
+        (make-process
+         :name "zig-analyzer-update"
+         :buffer buffer
+         :stderr errors
+         :noquery t
+         :connection-type 'pipe
+         :coding 'utf-8
+         :command (list "curl" "--silent" "--show-error" "--fail" "--location"
+                        "--max-time" "5" url)
+         :sentinel
+         (lambda (process _event)
+           (unless (process-live-p process)
+             (let ((body (and (eq (process-status process) 'exit)
+                              (zerop (process-exit-status process))
+                              (with-current-buffer buffer (buffer-string)))))
+               (kill-buffer buffer)
+               (when (buffer-live-p errors)
+                 (kill-buffer errors))
+               (funcall callback body)))))
+      (error
+       (kill-buffer buffer)
+       (kill-buffer errors)
+       (funcall callback nil)))))
+
+(defun zig-analyzer--server-version (server)
+  "Return the version SERVER reports in its initialize result, or nil.
+SERVER is an Eglot server or an lsp-mode target, `(lsp . WORKSPACE)'."
+  (let ((version (if (zig-analyzer--lsp-workspace-p server)
+                     (and (fboundp 'lsp-workspace-server-version)
+                          (lsp-workspace-server-version (cdr server)))
+                   (plist-get (eglot--server-info server) :version))))
+    (and (zig-analyzer--nonempty-p version) version)))
+
+(defun zig-analyzer--installed-version ()
+  "Return the tag of the installed release, or nil."
+  (when-let* ((release (cdr (zig-analyzer-installed))))
+    ;; <tag>-<arch>-<os>-<optimize>: the tag can contain hyphens.
+    (when (string-match "\\`zig-analyzer-\\(v[0-9]+\\.[0-9]+\\.[0-9]+[0-9A-Za-z.-]*\\)-[[:alnum:]_]+-[[:alnum:]_]+-[[:alnum:]_]+\\'"
+                        release)
+      (match-string 1 release))))
+
+(cl-defun zig-analyzer--check-updates (&key force version url server notify
+                                            notify-no-version callback)
+  "Check the release metadata for a newer release.
+FORCE checks even when `zig-analyzer-check-updates' is nil and reports a
+tag that was reported before.  The running version is VERSION, else the
+version of SERVER, else that of the installed release.  URL replaces
+`zig-analyzer-update-url'.  NOTIFY replaces `message' for the report.
+NOTIFY-NO-VERSION reports a missing version.  CALLBACK gets the tag, the
+running version, and the outcome: `newer', `up-to-date', `no-data',
+`invalid', `no-version', `disabled', `checking', or `reported'."
+  (let ((done (lambda (tag current status)
+                (when callback (funcall callback tag current status))))
+        (report (or notify (lambda (text) (message "zig-analyzer: %s" text)))))
+    (cond
+     ((and (not force) (not zig-analyzer-check-updates))
+      (funcall done nil nil 'disabled))
+     (zig-analyzer--update-checking
+      (funcall done nil nil 'checking))
+     (t
+      (let ((current (or version
+                         (if server
+                             (zig-analyzer--server-version server)
+                           (zig-analyzer--installed-version)))))
+        (if (not current)
+            (progn
+              (when notify-no-version
+                (funcall report (if server
+                                    "the running server reports no version"
+                                  "no running server or installed release to check")))
+              (funcall done nil nil 'no-version))
+          (setq zig-analyzer--update-checking t)
+          (zig-analyzer--fetch
+           (or url zig-analyzer-update-url)
+           (lambda (body)
+             (setq zig-analyzer--update-checking nil)
+             (let* ((tag (and body (zig-analyzer--parse-metadata body)))
+                    (order (and tag (zig-analyzer-compare-versions tag current))))
+               (cond
+                ((not body) (funcall done nil current 'no-data))
+                ((not tag) (funcall done nil current 'invalid))
+                ((or (not order) (<= order 0)) (funcall done tag current 'up-to-date))
+                ((and (not force) (member tag zig-analyzer--update-prompted))
+                 (funcall done tag current 'reported))
+                (t
+                 (push tag zig-analyzer--update-prompted)
+                 (funcall report
+                          (format "%s is available (running %s); update it with M-x zig-analyzer-install-server"
+                                  tag current))
+                 (funcall done tag current 'newer))))))))))))
+
+(defun zig-analyzer--schedule-update-check (server)
+  "Check for updates a few seconds after the first zig-analyzer SERVER connects.
+For `eglot-connect-hook'; other servers are ignored."
+  (when (and (not zig-analyzer--update-scheduled)
+             (equal (plist-get (eglot--server-info server) :name) "zig-analyzer"))
+    (setq zig-analyzer--update-scheduled t)
+    (run-with-timer 5 nil
+                    (lambda ()
+                      (when (jsonrpc-running-p server)
+                        (zig-analyzer--check-updates :server server))))))
+
+(defun zig-analyzer--schedule-lsp-update-check ()
+  "Check for updates a few seconds after the first lsp-mode zig-analyzer connects.
+For `lsp-after-initialize-hook'; other servers are ignored."
+  (when-let* ((workspace (and (not zig-analyzer--update-scheduled)
+                              (zig-analyzer--lsp-workspace))))
+    (setq zig-analyzer--update-scheduled t)
+    (run-with-timer 5 nil
+                    (lambda ()
+                      (when (memq workspace (lsp--session-workspaces (lsp-session)))
+                        (zig-analyzer--check-updates
+                         :server (cons 'lsp workspace)))))))
+
+;;;###autoload
+(defun zig-analyzer-check-for-updates ()
+  "Check now whether a newer zig-analyzer release exists.
+The version is that of the server of the current buffer, else that of the
+installed release.  Unlike the automatic check, report a newer release even
+when it was reported before, and report when the server is up to date."
+  (interactive)
+  (zig-analyzer--check-updates
+   :force t
+   :server (ignore-errors (zig-analyzer--client-target))
+   :notify-no-version t
+   :callback (lambda (tag _current status)
+               (pcase status
+                 ('up-to-date (message "zig-analyzer: %s is the latest release" tag))
+                 ('no-data (message "zig-analyzer: cannot read the release metadata"))
+                 ('invalid (message "zig-analyzer: the release metadata is not valid"))
+                 ('checking (message "zig-analyzer: an update check is already running"))))))
 
 ;;;###autoload
 (defun zig-analyzer-reload-workspace ()
@@ -800,11 +1619,11 @@ a non-nil `zig-analyzer-executable' stays in use instead."
 (defun zig-analyzer-restart ()
   "Restart the zig-analyzer server of the current buffer."
   (interactive)
-  (if-let* ((workspace (zig-analyzer--lsp-workspace)))
-      (lsp-workspace-restart workspace)
-    (let ((server (zig-analyzer--current-server))
-          (buffer (current-buffer)))
-      (zig-analyzer--restart-server server buffer))))
+  (let ((target (zig-analyzer--client-target))
+        (buffer (current-buffer)))
+    (if (zig-analyzer--lsp-workspace-p target)
+        (lsp-workspace-restart (cdr target))
+      (zig-analyzer--restart-server target buffer))))
 
 ;;;###autoload
 (defun zig-analyzer-show-log ()
