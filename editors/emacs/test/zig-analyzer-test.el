@@ -312,6 +312,40 @@
             (should-not (with-current-buffer source (overlays-in (point-min) (point-max))))))
       (kill-buffer source))))
 
+(ert-deftest zig-analyzer-view-file-status-unknown-file ()
+  (let ((buffer (zig-analyzer-test--view 'fileStatus nil)))
+    (with-current-buffer buffer
+      (should (equal (buffer-string) "zig-analyzer does not know this file\n")))))
+
+(ert-deftest zig-analyzer-view-quit-clears-range ()
+  (let ((source (generate-new-buffer "source.zig")))
+    (unwind-protect
+        (progn
+          (with-current-buffer source (insert "const x = 1;\n"))
+          (let ((view (zig-analyzer-test--view 'syntaxTree "root@0..5\n" source)))
+            (with-current-buffer view
+              (goto-char (point-min))
+              (zig-analyzer--view-show-range)
+              (should zig-analyzer--view-overlay)
+              (cl-letf (((symbol-function 'quit-window) #'ignore))
+                (zig-analyzer-view-quit))
+              (should-not zig-analyzer--view-overlay)
+              (should-not (with-current-buffer source
+                            (overlays-in (point-min) (point-max)))))
+            (kill-buffer view)))
+      (kill-buffer source))))
+
+(ert-deftest zig-analyzer-check-for-updates-uses-view-server ()
+  (let (seen)
+    (cl-letf (((symbol-function 'eglot-current-server) (lambda () nil))
+              ((symbol-function 'jsonrpc-running-p) (lambda (_) t))
+              ((symbol-function 'zig-analyzer--check-updates)
+               (lambda (&rest args) (setq seen (plist-get args :server)))))
+      (with-temp-buffer
+        (setq zig-analyzer--view-server 'view-server)
+        (zig-analyzer-check-for-updates)))
+    (should (eq seen 'view-server))))
+
 (ert-deftest zig-analyzer-commands-send-requests ()
   (let ((requests nil)
         (buffer-file-name "/tmp/zig-analyzer-test.zig"))

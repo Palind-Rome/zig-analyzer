@@ -762,7 +762,14 @@ row, both lists, and INDENT starts each line."
                  (list :module module)))))))))
 
 (defun zig-analyzer--render-file-status (result)
-  "Insert the file status RESULT."
+  "Insert the file status RESULT, nil when the server does not know the file."
+  (if (null result)
+      (zig-analyzer--view-line
+       (list (cons "zig-analyzer does not know this file" 'comment)))
+    (zig-analyzer--render-file-status-fields result)))
+
+(defun zig-analyzer--render-file-status-fields (result)
+  "Insert the fields of the file status RESULT."
   (zig-analyzer--view-fields
    (list
     (cons "File" (list (zig-analyzer--view-value
@@ -1000,9 +1007,16 @@ row, both lists, and INDENT starts each line."
   (when zig-analyzer--view-refresh
     (funcall zig-analyzer--view-refresh)))
 
+(defun zig-analyzer-view-quit ()
+  "Close this view and remove its range highlight from the source buffer."
+  (interactive)
+  (zig-analyzer--view-clear-range)
+  (quit-window))
+
 (defvar zig-analyzer-view-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'zig-analyzer-view-follow)
+    (define-key map (kbd "q") #'zig-analyzer-view-quit)
     map)
   "Keymap of `zig-analyzer-view-mode'.")
 
@@ -1013,7 +1027,8 @@ row, both lists, and INDENT starts each line."
   (setq truncate-lines t)
   (setq-local revert-buffer-function #'zig-analyzer--view-revert)
   (add-hook 'post-command-hook #'zig-analyzer--view-show-range nil t)
-  (add-hook 'kill-buffer-hook #'zig-analyzer--view-clear-range nil t))
+  (add-hook 'kill-buffer-hook #'zig-analyzer--view-clear-range nil t)
+  (add-hook 'quit-window-hook #'zig-analyzer--view-clear-range nil t))
 
 (defun zig-analyzer--view-open (server kind title params &optional source)
   "Request KIND from SERVER with PARAMS and render it in the view TITLE.
@@ -1289,7 +1304,7 @@ when it was reported before, and report when the server is up to date."
   (interactive)
   (zig-analyzer--check-updates
    :force t
-   :server (ignore-errors (eglot-current-server))
+   :server (ignore-errors (zig-analyzer--current-server))
    :notify-no-version t
    :callback (lambda (tag _current status)
                (pcase status
