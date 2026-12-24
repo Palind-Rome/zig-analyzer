@@ -427,8 +427,10 @@ command list, so a client that can only trigger requests through commands still 
 status and debug views.
 
 The raw `zig-analyzer/health` request is the user-facing status for clients that can send custom
-requests; the dedicated editor integrations do not expose an editor command for it yet. It does
-not wait for projects to finish loading.
+requests. Only the VS Code, Neovim, Vim, and Emacs integrations show it (other editors do not yet): the VS Code status bar, menu, and status view; the
+Neovim `:ZigAnalyzer health` and `:checkhealth zig-analyzer`; the Vim `:ZigAnalyzer status` and
+`:ZigAnalyzer copyReport`; and the Emacs `zig-analyzer-status` and `zig-analyzer-copy-health-report`.
+It does not wait for projects to finish loading.
 It reports the server version and the zig version it was built with, the zig executable and version
 (and why `zig env` failed, when it did), whether the zig version is supported, every workspace and
 project root with its state (loading, loaded, building, failed with the reason, not loaded,
