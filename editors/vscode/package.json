@@ -121,6 +121,11 @@
         "category": "zig-analyzer"
       },
       {
+        "command": "zig-analyzer.copyHealthReport",
+        "title": "Copy Health Report",
+        "category": "zig-analyzer"
+      },
+      {
         "command": "zig-analyzer.showFileStatus",
         "title": "Show File Status",
         "category": "zig-analyzer"

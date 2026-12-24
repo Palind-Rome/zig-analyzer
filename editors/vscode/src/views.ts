@@ -1,6 +1,8 @@
-// Renders the results of the server's inspection requests (`zig-analyzer/status`, `fileStatus`,
+// Renders the results of the server's inspection requests (`zig-analyzer/health`, `status`, `fileStatus`,
 // `syntaxTree`, `moduleGraph`) as text with styled ranges and a target for each line. Needs no VS
 // Code, so that the unit tests can run it.
+
+import type { HealthResult } from "./health";
 
 export type Style = "type" | "token" | "string" | "comment" | "number" | "title" | "label" | "path" | "error";
 
@@ -15,7 +17,7 @@ export interface View {
   targets: Map<number, Target>;
 }
 
-export type Kind = "status" | "fileStatus" | "syntaxTree" | "moduleGraph" | "packages";
+export type Kind = "health" | "status" | "fileStatus" | "syntaxTree" | "moduleGraph" | "packages";
 
 /** How paths and times are shown */
 export interface Format {
@@ -108,6 +110,79 @@ function fields(b: Builder, items: [string, string | Value[]][]): void {
       b.add([[l, "label"], " ".repeat(width - l.length + 2), ...chunks], target);
     });
   }
+}
+
+/** `a` followed by `rest`, whose lines, styles, and targets move down */
+export function join(a: View, ...rest: View[]): View {
+  const b = new Builder();
+  b.lines = [...a.lines];
+  b.styles = [...a.styles];
+  b.targets = new Map(a.targets);
+  for (const v of rest) {
+    const at = b.lines.length;
+    b.lines.push(...v.lines);
+    for (const s of v.styles) b.styles.push({ ...s, line: s.line + at });
+    for (const [line, t] of v.targets) b.targets.set(line + at, "line" in t ? { line: t.line + at } : t);
+  }
+  return b;
+}
+
+/** A blank line, then `text` as a title */
+export function heading(text: string): View {
+  const b = new Builder();
+  b.add([""]);
+  b.add([[text, "title"]]);
+  return b;
+}
+
+const levelStyle: Record<HealthResult["level"], Style> = { ok: "string", loading: "comment", warning: "number", error: "error" };
+
+function health(result: HealthResult, f: Format): View {
+  const b = new Builder();
+  const zig = result.zig;
+  const supported = zig.supported === null ? "" : zig.supported ? ", supported" : ", not supported";
+  const matches = zig.matches_build === false ? `, differs from the ${result.server.built_with_zig} the server was built with` : "";
+  b.add([["Health", "title"]]);
+  fields(b, [
+    ["Level", [[[[result.level, levelStyle[result.level]]]]]],
+    ["Summary", result.summary],
+    ["Server", `${result.server.version} (built with zig ${result.server.built_with_zig})`],
+    ["Log file", result.server.log_file ? [[[[f.path(result.server.log_file), "path"]], { file: result.server.log_file }]] : "none"],
+    ["Zig", zig.path ? [[[[f.path(zig.path), "path"]]]] : "unknown"],
+    ["Zig version", zig.version ? `${zig.version}${supported}${matches}` : "unknown"],
+    ["Zig lib", zig.lib_dir ? [[[[f.path(zig.lib_dir), "path"]]]] : "unknown"],
+    ...(zig.error ? [["Zig error", [[[[zig.error, "error"]]]]] as [string, Value[]]] : []),
+  ]);
+
+  b.add([""]);
+  b.add([[`Projects [${result.projects.length}]`, "title"]]);
+  if (result.projects.length === 0) b.add(["  ", ["none", "comment"]]);
+  for (const p of result.projects) {
+    const state = p.state.replace(/_/g, " ");
+    const style: Style | undefined = p.state === "failed" ? "error" : p.state === "loaded" || p.state === "building" ? undefined : "comment";
+    const chunks: Chunk[] = ["  ", [f.path(p.root), "path"], "  ", [state, style]];
+    if (p.sub_project) chunks.push(["  (nested project)", "comment"]);
+    b.add(chunks);
+    if (p.reason) b.add(["    ", [p.reason, "error"]]);
+    const details: string[] = [];
+    if (p.source_files != null) details.push(`${p.source_files} source files`);
+    if (p.last_build) details.push(`last build ${f.time(p.last_build.at_ms)}: ${p.last_build.files} files, ${p.last_build.diagnostics} diagnostics`);
+    if (details.length) b.add(["    ", [details.join("; "), "comment"]]);
+  }
+
+  b.add([""]);
+  b.add([[`Problems [${result.problems.length}]`, "title"]]);
+  if (result.problems.length === 0) b.add(["  ", ["none", "comment"]]);
+  for (const p of result.problems) {
+    b.add(["  ", [p.severity, p.severity === "error" ? "error" : "number"], " ", [`(${p.source})`, "comment"], " ", p.message]);
+    if (p.project) b.add(["    ", [f.path(p.project), "path"]]);
+  }
+
+  b.add([""]);
+  b.add([[`Recent warnings [${result.warnings.length}]`, "title"]]);
+  if (result.warnings.length === 0) b.add(["  ", ["none", "comment"]]);
+  for (const w of result.warnings) b.add(["  ", [f.time(w.at_ms), "comment"], " ", [`(${w.source})`, "comment"], " ", w.message]);
+  return b;
 }
 
 function syntaxTree(result: string): View {
@@ -380,6 +455,8 @@ export function render(kind: Kind, result: unknown, f: Format): View {
       return fileStatus(result as FileStatusResult, f);
     case "packages":
       return packages(result as PackagesResult, f);
+    case "health":
+      return health(result as HealthResult, f);
     case "status":
       return status(result as StatusResult);
   }
