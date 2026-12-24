@@ -126,6 +126,15 @@ function! zig_analyzer#request(method, params, Callback) abort
   endif
 endfunction
 
+" Like `zig_analyzer#request`, bound to the server of the current buffer at this moment: for a
+" sequence of requests that must all reach the same server
+function! zig_analyzer#bound_request() abort
+  if s:backend ==# 'yegappan'
+    return zig_analyzer#yegappan#BoundRequest()
+  endif
+  return function('zig_analyzer#request')
+endfunction
+
 function! s:document() abort
   let l:uri = s:backend ==# 'yegappan' ? zig_analyzer#yegappan#Uri(bufnr('%')) : lsp#utils#get_buffer_uri(bufnr('%'))
   return {'textDocument': {'uri': l:uri}}
@@ -147,7 +156,7 @@ function! zig_analyzer#complete(lead, line, pos) abort
     call remove(l:words, -1)
   endif
   if empty(l:words)
-    let l:names = sort(keys(s:commands) + ['install', 'checkUpdates', 'reloadWorkspace', 'restart'])
+    let l:names = sort(keys(s:commands) + ['install', 'checkUpdates', 'copyReport', 'reloadWorkspace', 'restart'])
   elseif l:words[0] ==# 'install'
     let l:names = ['latest'] + copy(g:zig_analyzer#install#optimize_modes)
   else
@@ -171,6 +180,14 @@ function! zig_analyzer#command(name, ...) abort
   endif
   if a:0 > 0
     call s:error(a:name . ' takes no arguments')
+    return
+  endif
+  if a:name ==# 'copyReport'
+    call zig_analyzer#health#report(function('zig_analyzer#request'), function('s:copied'))
+    return
+  endif
+  if a:name ==# 'status'
+    call zig_analyzer#health#status(zig_analyzer#bound_request(), function('s:show_status'))
     return
   endif
   if a:name ==# 'reloadWorkspace'
@@ -197,6 +214,23 @@ function! zig_analyzer#command(name, ...) abort
   let l:params = l:needs_file ? s:document() : v:null
   let l:source = a:name ==# 'syntaxTree' ? bufnr('%') : -1
   call zig_analyzer#request('zig-analyzer/' . a:name, l:params, function('s:show', [a:name, l:title, l:source]))
+endfunction
+
+function! s:show_status(combined, error) abort
+  if !empty(a:error)
+    call s:report(a:error)
+    return
+  endif
+  call zig_analyzer#view#show('status', 'status', a:combined, -1)
+endfunction
+
+function! s:copied(report, error) abort
+  if !empty(a:error)
+    call s:report(a:error)
+    return
+  endif
+  let l:set = zig_analyzer#health#copy(a:report)
+  echomsg 'zig-analyzer: health report copied to register ' . join(l:set, ', ')
 endfunction
 
 function! s:report(error) abort
