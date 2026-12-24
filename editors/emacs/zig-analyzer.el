@@ -1117,8 +1117,128 @@ row, both lists, and INDENT starts each line."
                  (nreverse rows) "  " '(token type string string comment comment)
                  (nreverse targets)))))))))
 
-(defun zig-analyzer--render-status (result)
-  "Insert the server status RESULT."
+(defun zig-analyzer--health-time (at-ms)
+  "Return AT-MS, Unix milliseconds, as UTC text."
+  (format-time-string "%Y-%m-%d %H:%M:%S UTC" (/ at-ms 1000) t))
+
+(defun zig-analyzer--health-state (project)
+  "Return the state text of the health PROJECT."
+  (let ((state (plist-get project :state)))
+    (concat (pcase state
+              ("loaded" "loaded")
+              ("building" "loaded, building")
+              ("loading" "loading")
+              ("failed" "failed")
+              ("not_loaded" "not loaded")
+              ("disabled" "not loaded (build.enable is off)")
+              ("no_build_zig" "no build.zig")
+              (_ (format "%s" state)))
+            (if (zig-analyzer--true-p (plist-get project :sub_project))
+                " (sub-project)" ""))))
+
+(defun zig-analyzer--render-health (health)
+  "Insert the summary of the server health result HEALTH.
+HEALTH is nil, or a string with the reason, when the server gave no health."
+  (if (not (consp health))
+      (progn
+        (zig-analyzer--view-line
+         (list '("Health" . title)
+               (format " not available: %s"
+                       (or health "the server does not support zig-analyzer/health"))))
+        (zig-analyzer--view-line (list "")))
+    (let* ((level (plist-get health :level))
+           (zig (plist-get health :zig))
+           (server (plist-get health :server))
+           (build-note
+            (concat (if (eq (plist-get zig :matches_build) :json-false)
+                        " (differs from the version built with)" "")
+                    (if (eq (plist-get zig :supported) :json-false)
+                        " (not supported)" ""))))
+      (zig-analyzer--view-line (list '("Health" . title)))
+      (zig-analyzer--view-fields
+       (append
+        (list
+         (cons "  Status"
+               (list (zig-analyzer--view-value
+                      (list (cons (format "%s" level)
+                                  (pcase level
+                                    ("ok" 'string)
+                                    ("loading" 'comment)
+                                    ("warning" 'number)
+                                    (_ 'error)))
+                            (format ": %s" (plist-get health :summary))))))
+         (cons "  Server" (format "%s (built with zig %s)"
+                                  (or (plist-get server :version) "unknown")
+                                  (or (plist-get server :built_with_zig) "unknown")))
+         (cons "  Zig" (concat (or (plist-get zig :version) "unknown") build-note
+                               (if (zig-analyzer--nonempty-p (plist-get zig :path))
+                                   (format ", %s" (plist-get zig :path)) "")
+                               (if (zig-analyzer--nonempty-p (plist-get zig :lib_dir))
+                                   (format ", lib %s" (plist-get zig :lib_dir)) ""))))
+        (when (zig-analyzer--nonempty-p (plist-get zig :error))
+          (list (cons "  Zig error"
+                      (list (zig-analyzer--view-value
+                             (list (cons (plist-get zig :error) 'error)))))))
+        (list (cons "  Log file" (if (zig-analyzer--nonempty-p (plist-get server :log_file))
+                                     (plist-get server :log_file)
+                                   "none (stderr only)")))))
+      (zig-analyzer--view-line (list ""))
+      (zig-analyzer--view-line (list '("Projects" . title)))
+      (let ((projects (zig-analyzer--list (plist-get health :projects))))
+        (if (null projects)
+            (zig-analyzer--view-line (list "  " '("none" . comment)))
+          (dolist (project projects)
+            (let ((build (plist-get project :last_build))
+                  (reason (plist-get project :reason))
+                  (files (plist-get project :source_files))
+                  (root (plist-get project :root)))
+              (zig-analyzer--view-line
+               (list "  " (cons (zig-analyzer--view-path root) 'path)
+                     "  "
+                     (cons (zig-analyzer--health-state project)
+                           (if (equal (plist-get project :state) "failed") 'error nil))
+                     (if (zig-analyzer--nonempty-p reason) (format ": %s" reason) "")
+                     (if (integerp files) (format ", %d source files" files) "")
+                     (if (consp build)
+                         (format ", last build %s with %d diagnostics in %d files"
+                                 (zig-analyzer--health-time (plist-get build :at_ms))
+                                 (plist-get build :diagnostics)
+                                 (plist-get build :files))
+                       ""))
+               (list :file root))))))
+      (zig-analyzer--view-line (list ""))
+      (zig-analyzer--view-line (list '("Problems" . title)))
+      (let ((problems (zig-analyzer--list (plist-get health :problems))))
+        (if (null problems)
+            (zig-analyzer--view-line (list "  " '("none" . comment)))
+          (dolist (problem problems)
+            (zig-analyzer--view-line
+             (list "  "
+                   (cons (format "%s (%s%s)" (plist-get problem :severity)
+                                 (plist-get problem :source)
+                                 (if (zig-analyzer--nonempty-p (plist-get problem :project))
+                                     (format " %s" (plist-get problem :project)) ""))
+                         (if (equal (plist-get problem :severity) "error") 'error 'number))
+                   (format ": %s" (plist-get problem :message)))))))
+      (zig-analyzer--view-line (list ""))
+      (zig-analyzer--view-line (list '("Recent warnings" . title)))
+      (let ((warnings (zig-analyzer--list (plist-get health :warnings))))
+        (if (null warnings)
+            (zig-analyzer--view-line (list "  " '("none" . comment)))
+          (dolist (warning warnings)
+            (zig-analyzer--view-line
+             (list "  "
+                   (cons (zig-analyzer--health-time (plist-get warning :at_ms)) 'comment)
+                   (format " (%s): %s" (plist-get warning :source)
+                           (plist-get warning :message)))))))
+      (zig-analyzer--view-line (list ""))
+      (zig-analyzer--view-line (list '("Performance" . title))))))
+
+(defun zig-analyzer--render-status (result &optional health)
+  "Insert the server status RESULT after the server HEALTH, when given.
+HEALTH is the health result, or a string with why there is none."
+  (when health
+    (zig-analyzer--render-health health))
   (let ((causes (plist-get result :incomplete_causes))
         (allocator (plist-get result :allocator))
         (max-rss (plist-get result :max_rss_kb))
@@ -1192,14 +1312,15 @@ row, both lists, and INDENT starts each line."
                                (string< (plist-get x :name) (plist-get y :name))))))))
      "  " '(token))))
 
-(defun zig-analyzer--render (kind result)
-  "Insert RESULT of the request KIND into the current buffer."
+(defun zig-analyzer--render (kind result &optional health)
+  "Insert RESULT of the request KIND into the current buffer.
+HEALTH is the health of the server, shown with the status."
   (pcase kind
     ('syntaxTree (zig-analyzer--render-syntax-tree result))
     ('moduleGraph (zig-analyzer--render-module-graph result))
     ('fileStatus (zig-analyzer--render-file-status result))
     ('packages (zig-analyzer--render-packages result))
-    ('status (zig-analyzer--render-status result))))
+    ('status (zig-analyzer--render-status result health))))
 
 (defun zig-analyzer--byte-position (offset)
   "Return the position of the 0-based byte OFFSET in the current buffer."
@@ -1304,11 +1425,22 @@ The replacement is the server of a Zig buffer in the same directory."
                  (buffer-list)))
       (user-error "The zig-analyzer server of this view is gone; reopen the view")))
 
+(defun zig-analyzer--request-health (server)
+  "Return the health of SERVER, or a string with why it gave none.
+Servers without `zig-analyzer/health' answer with an error."
+  (condition-case err
+      (let ((health (zig-analyzer--request-to server :zig-analyzer/health nil)))
+        (if (and (consp health) (plist-get health :summary))
+            health
+          "the answer is not a health result"))
+    (error (error-message-string err))))
+
 (defun zig-analyzer--view-open (server kind title params &optional source)
   "Request KIND from SERVER with PARAMS and render it in the view TITLE.
 SOURCE is the buffer the result describes.  Return the view buffer."
   (let ((result (zig-analyzer--request-to
                  server (intern (format ":zig-analyzer/%s" kind)) params))
+        (health (and (eq kind 'status) (zig-analyzer--request-health server)))
         (directory (or (ignore-errors
                          (if (zig-analyzer--lsp-workspace-p server)
                              (lsp--workspace-root (cdr server))
@@ -1329,7 +1461,7 @@ SOURCE is the buffer the result describes.  Return the view buffer."
               (lambda ()
                 (zig-analyzer--view-open
                  (zig-analyzer--live-target server) kind title params source)))
-        (zig-analyzer--render kind result)
+        (zig-analyzer--render kind result health)
         (goto-char (point-min))))
     buffer))
 
@@ -1343,9 +1475,26 @@ With WITH-FILE, the request is about the current buffer's file."
 
 ;;;###autoload
 (defun zig-analyzer-status ()
-  "Show what the zig-analyzer server is doing."
+  "Show the health of the zig-analyzer server and what it is doing.
+The health (zig, projects, problems, recent warnings) comes first, then the
+queries and memory."
   (interactive)
   (zig-analyzer--show 'status "status"))
+
+;;;###autoload
+(defun zig-analyzer-copy-health-report ()
+  "Copy the health report of the zig-analyzer server to the kill ring.
+The report has the server and zig versions, the state of each project, the
+problems, and the recent warnings, to paste into an issue.  The server writes
+the home directory as `~'.  Nothing is copied unless you run this command."
+  (interactive)
+  (let* ((health (zig-analyzer--request-health (zig-analyzer--client-target)))
+         (report (and (consp health) (plist-get health :report))))
+    (unless (zig-analyzer--nonempty-p report)
+      (user-error "The zig-analyzer server gave no health report: %s"
+                  (if (stringp health) health "it has no report")))
+    (kill-new report)
+    (message "zig-analyzer: copied the health report to the kill ring")))
 
 ;;;###autoload
 (defun zig-analyzer-file-status ()

@@ -94,6 +94,17 @@ let g:zig_analyzer_settings = {
 
 See `:help zig_analyzer`.
 
+## Server health
+
+`:ZigAnalyzer status` starts with the server's health: a one-line summary, the `zig` in use (path,
+version, whether it is supported), each project with its state and the reason it failed to load,
+the current problems, and the recent warnings; the performance statistics follow. A server without
+the `zig-analyzer/health` request shows the statistics alone.
+
+`:ZigAnalyzer copyReport` copies a plain-text report (versions, `zig`, projects, warnings; the home
+directory is written as `~`) to the unnamed register and, when Vim has a clipboard, to the clipboard
+registers, to paste into an issue. It copies only when you run it.
+
 ## Test
 
 From the zig-analyzer repository: the smoke test opens a copy of `editors/test-project` and needs
@@ -110,6 +121,13 @@ ZIG_ANALYZER=/path/to/zig-analyzer ZA_CLIENT=yegappan ZA_CLIENT_DIR=/path/to/yeg
 `test/install.vim` tests `:ZigAnalyzer install` the same way, on fake releases in a local
 directory signed by `test/release.mjs`; it also needs `node`, `minisign`, `curl`, `tar`, and
 `sha256sum` or `shasum`.
+
+`test/health.vim` checks the health view and `:ZigAnalyzer copyReport` against canned answers and
+needs no server or LSP client:
+
+```sh
+ZA_RESULT=/tmp/health.txt vim -N -u NONE -i NONE --not-a-term -S test/health.vim; cat /tmp/health.txt
+```
 
 `test/update.vim` needs only `curl`:
 

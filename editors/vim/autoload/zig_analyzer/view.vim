@@ -271,8 +271,115 @@ function! s:packages(result) abort
   return l:v
 endfunction
 
+let s:level_groups = {'ok': 'String', 'loading': 'Comment', 'warning': 'WarningMsg', 'error': 'ErrorMsg'}
+let s:state_groups = {'loaded': 'String', 'building': 'String', 'loading': 'Comment', 'failed': 'ErrorMsg',
+      \ 'not_loaded': 'WarningMsg', 'disabled': 'Comment', 'no_build_zig': 'Comment'}
+let s:state_names = {'not_loaded': 'not loaded', 'no_build_zig': 'no build.zig'}
+
+" The health summary: the one-line summary, the zig in use, the projects, the current problems, and
+" the recent warnings (newest first)
+function! s:health(v, h) abort
+  let l:level = get(a:h, 'level', 'ok')
+  call s:add(a:v, [[get(a:h, 'summary', ''), get(s:level_groups, l:level, '')]])
+  call s:add(a:v, [''])
+  let l:zig = get(a:h, 'zig', {})
+  let l:srv = get(a:h, 'server', {})
+  let l:zig_text = s:nonempty(get(l:zig, 'version', v:null)) ? l:zig.version : 'unknown'
+  if get(l:zig, 'matches_build', v:null) is v:false
+    let l:zig_text .= ' (differs from the version built with)'
+  endif
+  if get(l:zig, 'supported', v:null) is v:false
+    let l:zig_text .= ' (not supported)'
+  endif
+  let l:items = [
+        \ ['Server', printf('%s (built with zig %s)', get(l:srv, 'version', 'unknown'), get(l:srv, 'built_with_zig', 'unknown'))],
+        \ ['Zig', l:zig_text],
+        \ ['Zig executable', s:nonempty(get(l:zig, 'path', v:null)) ? l:zig.path : 'unknown'],
+        \ ]
+  if s:nonempty(get(l:zig, 'lib_dir', v:null))
+    call add(l:items, ['Zig lib', l:zig.lib_dir])
+  endif
+  if s:nonempty(get(l:zig, 'error', v:null))
+    call add(l:items, ['Zig error', [[[[l:zig.error, 'ErrorMsg']], {}]]])
+  endif
+  call add(l:items, ['Log file', s:nonempty(get(l:srv, 'log_file', v:null)) ? l:srv.log_file : 'none'])
+  call s:fields(a:v, l:items)
+
+  call s:add(a:v, [''])
+  call s:add(a:v, [['Projects', 'Title']])
+  let l:projects = get(a:h, 'projects', [])
+  if empty(l:projects)
+    call s:add(a:v, ['  ', ['none', 'Comment']])
+  endif
+  for l:p in l:projects
+    let l:state = get(l:p, 'state', 'unknown')
+    let l:chunks = ['  ', [s:path(l:p.root), 'Directory'], '  ', [get(s:state_names, l:state, l:state), get(s:state_groups, l:state, '')]]
+    if get(l:p, 'sub_project', v:false) is v:true
+      call add(l:chunks, ['  (sub-project)', 'Comment'])
+    endif
+    call s:add(a:v, l:chunks, {'file': l:p.root})
+    if s:nonempty(get(l:p, 'reason', v:null))
+      call s:add(a:v, ['    ', [l:p.reason, 'ErrorMsg']])
+    endif
+    let l:info = []
+    if s:nonempty(get(l:p, 'source_files', v:null))
+      call add(l:info, printf('%d source files', l:p.source_files))
+    endif
+    let l:b = get(l:p, 'last_build', v:null)
+    if s:nonempty(l:b)
+      call add(l:info, printf('last build %s: %d files, %d diagnostics', strftime('%Y-%m-%d %H:%M:%S', l:b.at_ms / 1000), l:b.files, l:b.diagnostics))
+    endif
+    if !empty(l:info)
+      call s:add(a:v, ['    ', [join(l:info, ', '), 'Comment']])
+    endif
+  endfor
+
+  call s:add(a:v, [''])
+  call s:add(a:v, [['Problems', 'Title']])
+  let l:problems = get(a:h, 'problems', [])
+  if empty(l:problems)
+    call s:add(a:v, ['  ', ['none', 'Comment']])
+  endif
+  for l:pr in l:problems
+    let l:group = l:pr.severity ==# 'error' ? 'ErrorMsg' : 'WarningMsg'
+    let l:chunks = ['  ', [l:pr.severity, l:group], ' ', ['[' . l:pr.source . ']', 'Comment'], ' ', l:pr.message]
+    if s:nonempty(get(l:pr, 'project', v:null))
+      call add(l:chunks, ['  ' . s:path(l:pr.project), 'Directory'])
+    endif
+    call s:add(a:v, l:chunks)
+  endfor
+
+  call s:add(a:v, [''])
+  call s:add(a:v, [['Recent warnings', 'Title'], [' (newest first)', 'Comment']])
+  let l:warnings = get(a:h, 'warnings', [])
+  if empty(l:warnings)
+    call s:add(a:v, ['  ', ['none', 'Comment']])
+  endif
+  for l:w in reverse(copy(l:warnings))
+    call s:add(a:v, ['  ', [strftime('%Y-%m-%d %H:%M:%S', l:w.at_ms / 1000), 'Number'], ' ', ['[' . l:w.source . ']', 'Comment'], ' ', l:w.message])
+  endfor
+endfunction
+
+" `result` has `health` and `status` (the answers of the two requests, v:null for one that failed)
+" and `health_error` (see zig_analyzer#health#status)
 function! s:status(result) abort
   let l:v = s:new()
+  if a:result.health isnot v:null
+    call s:health(l:v, a:result.health)
+  else
+    call s:add(l:v, [['Health', 'Title'], '  ', ['not available: ' . a:result.health_error, 'Comment']])
+  endif
+  if a:result.status isnot v:null
+    call s:add(l:v, [''])
+    call s:add(l:v, [['Performance', 'Title']])
+    call s:add(l:v, [''])
+    call s:performance(l:v, a:result.status)
+  endif
+  return l:v
+endfunction
+
+function! s:performance(v, result) abort
+  let l:v = a:v
   let l:causes = get(a:result, 'incomplete_causes', {})
   call s:fields(l:v, [
         \ ['Version', get(a:result, 'version', 'unknown')],
@@ -317,7 +424,6 @@ function! s:status(result) abort
           \ string(l:q.memos), string(l:q.keys), s:bytes(l:q.bytes), string(l:q.deps), string(l:q.incomplete)])
   endfor
   call s:table(l:v, l:rows, '  ', ['Identifier'])
-  return l:v
 endfunction
 
 " The 1-based line and byte column of byte `offset` in buffer `buf`

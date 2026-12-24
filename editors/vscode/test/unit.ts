@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { crc32, tarEntries, unpack, zipEntries } from "../src/archive";
 import * as entries from "../src/entries";
+import * as healthState from "../src/health";
 import * as installer from "../src/install";
 import * as minisign from "../src/minisign";
 import * as update from "../src/update";
@@ -445,6 +446,86 @@ function inspectionViews(): void {
     && JSON.stringify(index.position(11)) === '{"line":2,"character":0}', "byte offsets to UTF-16 positions");
 }
 
+function healthChecks(): void {
+  const format: views.Format = { path: (p) => p.replace(/^\/p\//, ""), time: () => "T" };
+  const base: healthState.HealthResult = {
+    level: "ok",
+    summary: "zig 0.16.0, 1 project loaded",
+    server: { version: "0.2.1", built_with_zig: "0.16.0", log_file: null },
+    zig: { path: "/z/zig", version: "0.16.0", lib_dir: "/z/lib", matches_build: true, supported: true, error: null },
+    projects: [{ root: "/p/app", sub_project: false, state: "loaded", reason: null, source_files: 12, last_build: { at_ms: 1, files: 2, diagnostics: 3 } }],
+    problems: [],
+    warnings: [],
+    report: "report text",
+  };
+  const bar = (h: healthState.HealthResult | undefined, state: healthState.ClientState = "running") => healthState.barState(state, h, "0.2.1", format.path);
+
+  const ok = bar(base);
+  check(ok.text === "$(check) zig-analyzer" && ok.background === undefined, "health bar: healthy shows a check");
+  check(ok.tooltip === "zig-analyzer 0.2.1: zig 0.16.0, 1 project loaded\nzig 0.16.0\napp: loaded", "health bar: tooltip has summary, zig version, and projects");
+  const loading = bar({ ...base, level: "loading", summary: "loading projects", projects: [{ ...base.projects[0], state: "loading" }] });
+  check(loading.text === "$(sync~spin) zig-analyzer" && loading.background === undefined && loading.tooltip.includes("app: loading"), "health bar: loading shows a spinner");
+  const warning = bar({ ...base, level: "warning", summary: "invalid setting" });
+  check(warning.text === "$(warning) zig-analyzer" && warning.background === "warning", "health bar: warning shows a warning icon and background");
+  const failed = bar({
+    ...base,
+    level: "error",
+    summary: "zig 0.12.0 is not supported",
+    zig: { ...base.zig, version: "0.12.0", supported: false },
+    projects: [{ ...base.projects[0], state: "failed", reason: "configure failed" }],
+  });
+  check(failed.text === "$(error) zig-analyzer" && failed.background === "error", "health bar: error shows an error icon and background");
+  check(failed.tooltip.includes("zig 0.12.0 (not supported)") && failed.tooltip.includes("app: failed (configure failed)"), "health bar: tooltip names the unsupported zig and the failure");
+  const missing = bar({ ...base, level: "error", summary: "zig not found", zig: { ...base.zig, version: null, supported: null, path: "/p/zig" } });
+  check(missing.tooltip.includes("zig: zig"), "health bar: a zig without version shows its path");
+  const old = bar(undefined);
+  check(old.text === "$(check) zig-analyzer" && old.tooltip === "zig-analyzer 0.2.1 is running" && old.background === undefined, "health bar: a server without health keeps the running state");
+  check(bar(undefined, "starting").text === "$(sync~spin) zig-analyzer" && bar(base, "starting").tooltip === "zig-analyzer is starting", "health bar: starting ignores the health");
+  const stopped = bar(base, "stopped");
+  check(stopped.text === "$(error) zig-analyzer" && stopped.background === "error" && stopped.tooltip === "zig-analyzer is not running", "health bar: stopped is an error");
+
+  const menu = healthState.menuSummary({ ...base, level: "warning", summary: "invalid setting" });
+  check(menu?.label === "$(warning) Warning: invalid setting" && menu.detail === "zig 0.16.0, /p/app: loaded", "health menu: the summary leads with its level");
+  check(healthState.menuSummary(undefined) === undefined, "health menu: no summary without health");
+  check(healthState.isMethodNotFound({ code: -32601 }) && !healthState.isMethodNotFound(new Error("x")) && !healthState.isMethodNotFound(undefined), "health: method not found is detected by code");
+
+  const view = views.render("health", {
+    ...base,
+    level: "error",
+    summary: "project failed",
+    zig: { ...base.zig, matches_build: false, error: "zig env failed" },
+    projects: [base.projects[0], { ...base.projects[0], root: "/p/lib", state: "failed", reason: "no step", sub_project: true, last_build: null }],
+    problems: [{ severity: "error", source: "project", project: "/p/lib", message: "no step" }],
+    warnings: [{ at_ms: 1, source: "settings", message: "unknown setting" }],
+  }, format);
+  const text = view.lines.join("\n");
+  check(view.lines[0] === "Health" && view.lines[1] === "Level        error" && view.lines[2] === "Summary      project failed", "health view: starts with the level and summary");
+  check(text.includes("Zig version  0.16.0, supported, differs from the 0.16.0 the server was built with") && text.includes("Zig error    zig env failed"), "health view: zig version and error");
+  check(text.includes("  app  loaded\n    12 source files; last build T: 2 files, 3 diagnostics"), "health view: a loaded project and its last build");
+  check(text.includes("  lib  failed  (nested project)\n    no step"), "health view: a failed nested project with its reason");
+  check(text.includes("Problems [1]\n  error (project) no step\n    lib") && text.includes("Recent warnings [1]\n  T (settings) unknown setting"), "health view: problems and warnings");
+  check(view.styles.some((s) => s.line === 1 && s.style === "error"), "health view: the level is styled");
+  const empty = views.render("health", { ...base, projects: [], problems: [], warnings: [] }, format).lines.join("\n");
+  check(empty.includes("Projects [0]\n  none") && empty.includes("Problems [0]\n  none") && empty.includes("Recent warnings [0]\n  none"), "health view: empty lists read none");
+
+  const stats = views.render("status", {
+    version: "0.2.1", revision: 1, files: 2, deep_verifications: 0, writes: 0, max_rss_kb: 1024, intern_pool_items: 0, intern_pool_bytes: 0, heap_bytes: 0,
+    allocator: null, queries: [],
+  }, format);
+  const healthView = views.render("health", base, format);
+  const joined = views.join(healthView, views.heading("Performance"), stats);
+  const at = healthView.lines.length;
+  check(joined.lines[0] === "Health" && joined.lines[at] === "" && joined.lines[at + 1] === "Performance" && joined.lines[at + 2] === stats.lines[0],
+    "status view: the health summary comes before the performance data");
+  check(joined.styles.some((s) => s.line === at + 1 && s.style === "title"), "status view: the performance heading is styled");
+  const target = healthView.targets.size;
+  check(target === 0 && joined.lines.length === at + 2 + stats.lines.length, "status view: join keeps every line");
+  const logged = views.render("health", { ...base, server: { ...base.server, log_file: "/p/log.txt" } }, format);
+  const withLog = views.join(logged, views.heading("x"));
+  const logLine = logged.lines.findIndex((l) => l.startsWith("Log file"));
+  check(JSON.stringify(withLog.targets.get(logLine)) === '{"file":"/p/log.txt"}', "status view: join keeps file targets");
+}
+
 function runnableEntries(): void {
   const text = [
     'test "adds" {}',
@@ -471,6 +552,7 @@ async function main(): Promise<void> {
     runnableEntries();
     updateChecks();
     inspectionViews();
+    healthChecks();
     blake2b();
     await signatures();
     await archives();
