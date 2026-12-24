@@ -137,9 +137,17 @@
         (zig-analyzer-status)
         (with-current-buffer "*zig-analyzer status*"
           (zig-analyzer-smoke--check
-           (and (string-match-p "^Version  +[0-9]" (buffer-string))
+           (and (string-match-p "^Health$" (buffer-string))
+                (string-match-p "^  Zig  +[0-9]" (buffer-string))
+                (string-match-p "^Version  +[0-9]" (buffer-string))
                 (string-match-p "^  Query  +Runs" (buffer-string)))
            "status view"))
+
+        (let ((kill-ring nil))
+          (zig-analyzer-copy-health-report)
+          (zig-analyzer-smoke--check
+           (string-match-p "^Projects:$" (or (car kill-ring) ""))
+           "health report"))
 
         (zig-analyzer-packages)
         (with-current-buffer "*zig-analyzer packages*"
