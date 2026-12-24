@@ -22,13 +22,16 @@ local function new() return setmetatable({ lines = {}, hls = {}, targets = {} },
 
 --- Appends a line made of `chunks` (strings, or `{ text, group }`)
 function View:add(chunks, target)
+  -- A buffer line cannot hold a newline: server text (messages, reasons) is flattened
+  local function flat(t) return (t:gsub('\r?\n', ' ')) end
   local text = ''
   for _, c in ipairs(chunks) do
     if type(c) == 'string' then
-      text = text .. c
+      text = text .. flat(c)
     else
-      if c[2] then table.insert(self.hls, { #self.lines, #text, #text + #c[1], c[2] }) end
-      text = text .. c[1]
+      local t = flat(c[1])
+      if c[2] then table.insert(self.hls, { #self.lines, #text, #text + #t, c[2] }) end
+      text = text .. t
     end
   end
   table.insert(self.lines, text)
@@ -224,8 +227,76 @@ function renderers.packages(result)
   return v
 end
 
-function renderers.status(result)
+local level_groups = { ok = 'DiagnosticOk', loading = 'DiagnosticInfo', warning = 'DiagnosticWarn', error = 'DiagnosticError' }
+
+--- The `zig-analyzer/health` result: the level and summary, the server, `zig`, the projects, the
+--- problems that hold now, and the recent warnings
+local function health_lines(v, h)
+  v:add({ { h.level, level_groups[h.level] or 'Normal' }, '  ', { h.summary } })
+  v:add({ '' })
+  local zig = h.zig
+  local zig_text = nonempty(zig.version) and zig.version or 'unknown'
+  if zig.matches_build == false then zig_text = zig_text .. ' (differs from the version the server was built with)' end
+  if zig.supported == false then zig_text = zig_text .. ' (not supported)' end
+  local log_file = nonempty(h.server.log_file) and h.server.log_file or nil
+  fields(v, {
+    { 'Server', ('%s (built with zig %s)'):format(h.server.version, h.server.built_with_zig) },
+    { 'Zig', zig_text },
+    { 'Zig path', nonempty(zig.path) and zig.path or 'unknown' },
+    { 'Zig lib', nonempty(zig.lib_dir) and zig.lib_dir or 'unknown' },
+    { 'Log file', log_file and { { { { path(log_file), 'Directory' } }, { file = log_file } } } or 'none (stderr only)' },
+  })
+  if nonempty(zig.error) then v:add({ { 'Zig error', 'Label' }, '  ', { zig.error, 'DiagnosticError' } }) end
+
+  v:add({ '' })
+  v:add({ { ('Projects [%d]:'):format(#h.projects), 'Title' } })
+  if #h.projects == 0 then v:add({ '  ', { 'none', 'Comment' } }) end
+  for _, p in ipairs(h.projects) do
+    local state_group = p.state == 'failed' and 'DiagnosticError' or (p.state == 'loaded' or p.state == 'building') and 'DiagnosticOk' or 'DiagnosticWarn'
+    local chunks = { '  ', { path(p.root), 'Directory' }, '  ', { p.state, state_group } }
+    if p.sub_project then table.insert(chunks, { ' (sub-project)', 'Comment' }) end
+    if nonempty(p.reason) then table.insert(chunks, ': ' .. p.reason) end
+    local info = {}
+    if nonempty(p.source_files) then table.insert(info, ('%d source files'):format(p.source_files)) end
+    local b = p.last_build
+    if nonempty(b) then
+      table.insert(info, ('last build %s: %d diagnostics in %d files'):format(os.date('%Y-%m-%d %H:%M:%S', math.floor(b.at_ms / 1000)), b.diagnostics, b.files))
+    end
+    if #info > 0 then table.insert(chunks, { '  ' .. table.concat(info, ', '), 'Comment' }) end
+    v:add(chunks)
+  end
+
+  v:add({ '' })
+  v:add({ { ('Problems [%d]:'):format(#h.problems), 'Title' } })
+  if #h.problems == 0 then v:add({ '  ', { 'none', 'Comment' } }) end
+  for _, p in ipairs(h.problems) do
+    local chunks = { '  ', { p.severity, p.severity == 'error' and 'DiagnosticError' or 'DiagnosticWarn' }, { ' (' .. p.source, 'Comment' } }
+    if nonempty(p.project) then table.insert(chunks, { ' ' .. path(p.project), 'Comment' }) end
+    vim.list_extend(chunks, { { ')', 'Comment' }, ': ' .. p.message })
+    v:add(chunks)
+  end
+
+  v:add({ '' })
+  v:add({ { ('Recent warnings [%d]:'):format(#h.warnings), 'Title' } })
+  if #h.warnings == 0 then v:add({ '  ', { 'none', 'Comment' } }) end
+  for _, w in ipairs(h.warnings) do
+    v:add({ '  ', { os.date('%Y-%m-%d %H:%M:%S', math.floor(w.at_ms / 1000)), 'Comment' }, { ' (' .. w.source .. ')', 'Comment' }, ': ' .. w.message })
+  end
+end
+
+function renderers.health(result)
   local v = new()
+  health_lines(v, result)
+  return v
+end
+
+function renderers.status(result, health)
+  local v = new()
+  if health then
+    health_lines(v, health)
+    v:add({ '' })
+    v:add({ { 'Statistics', 'Title' } })
+  end
   local causes = result.incomplete_causes or {}
   fields(v, {
     { 'Version', result.version or 'unknown' },
@@ -330,15 +401,57 @@ local function follow(buf)
   end
 end
 
---- Shows the result of `kind` (`status`, `fileStatus`, `syntaxTree`, `moduleGraph`) in the view
---- named `title`, reusing its window. `source` is the buffer the result describes.
-function M.show(kind, title, result, source)
-  local v = renderers[kind](result)
+local function find(title)
   local name = 'zig-analyzer://' .. title
-  local buf = vim.iter(vim.api.nvim_list_bufs()):find(function(b)
+  return vim.iter(vim.api.nvim_list_bufs()):find(function(b)
     return state[b] ~= nil and vim.api.nvim_buf_get_name(b) == name
   end) or -1
-  local win = buf ~= -1 and vim.fn.bufwinid(buf) or -1
+end
+
+--- Whether the view `title` is shown in a window
+function M.is_visible(title)
+  local buf = find(title)
+  return buf ~= -1 and #vim.fn.win_findbuf(buf) > 0
+end
+
+--- Whether the view's owner may be replaced by `client_id`: it is the same server, or the
+--- owner is gone (stopped or restarted) and the new server has the same root, so a restart takes
+--- the view over but an unrelated server does not
+local function owned_by(buf, client_id)
+  local owner = state[buf].client_id
+  if owner == client_id then return true end
+  local c = owner and vim.lsp.get_client_by_id(owner)
+  if c ~= nil and not c:is_stopped() then return false end
+  local new = vim.lsp.get_client_by_id(client_id)
+  return new ~= nil and state[buf].root_dir == new.config.root_dir
+end
+
+--- Whether the view `title` is shown and belongs to the server `client_id` (or to a server that
+--- has stopped, e.g. before a restart)
+function M.is_visible_for(title, client_id)
+  local buf = find(title)
+  return buf ~= -1 and #vim.fn.win_findbuf(buf) > 0 and owned_by(buf, client_id)
+end
+
+--- Shows the result of `kind` (`status`, `health`, `fileStatus`, `syntaxTree`, `moduleGraph`) in
+--- the view named `title`, reusing its window. `source` is the buffer the result describes. For
+--- `status`, `opts.health` is the `zig-analyzer/health` result shown above the statistics. With
+--- `opts.refresh`, a view that is shown is updated in place: the focus and the cursor stay, and
+--- nothing opens when it is not shown.
+--- `opts.client_id` and `opts.root_dir` are the server the result comes from and its root; a refresh only updates a view that shows
+--- the same server's result, so another server's view is never replaced.
+---@param opts? { health?: table, refresh?: boolean, client_id?: integer, root_dir?: string }
+function M.show(kind, title, result, source, opts)
+  opts = opts or {}
+  if opts.refresh then
+    if not M.is_visible_for(title, opts.client_id) then return end
+  end
+  local v = renderers[kind](result, opts.health)
+  local buf = find(title)
+  local name = 'zig-analyzer://' .. title
+  local win = buf ~= -1 and (vim.fn.win_findbuf(buf)[1] or -1) or -1
+  local previous = vim.api.nvim_get_current_win()
+  local cursor = opts.refresh and vim.api.nvim_win_get_cursor(win) or nil
   if buf == -1 then
     buf = vim.api.nvim_create_buf(false, true)
     vim.bo[buf].bufhidden = 'wipe'
@@ -350,7 +463,7 @@ function M.show(kind, title, result, source)
     vim.cmd('botright vsplit')
     vim.api.nvim_win_set_buf(0, buf)
     win = vim.api.nvim_get_current_win()
-  else
+  elseif not opts.refresh then
     vim.api.nvim_set_current_win(win)
   end
 
@@ -358,12 +471,13 @@ function M.show(kind, title, result, source)
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, v.lines)
   vim.bo[buf].modifiable = false
-  vim.bo[buf].filetype = 'zig-analyzer'
+  -- Setting the filetype fires FileType, which a refresh must not do
+  if vim.bo[buf].filetype ~= 'zig-analyzer' then vim.bo[buf].filetype = 'zig-analyzer' end
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for _, h in ipairs(v.hls) do
     vim.api.nvim_buf_set_extmark(buf, ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
   end
-  state[buf] = { targets = v.targets, source = source }
+  state[buf] = { targets = v.targets, source = source, client_id = opts.client_id, root_dir = opts.root_dir }
 
   vim.wo[win].wrap = false
   vim.wo[win].number = false
@@ -372,7 +486,7 @@ function M.show(kind, title, result, source)
   vim.wo[win].foldmethod = 'indent'
   vim.wo[win].foldlevel = 99
   vim.bo[buf].shiftwidth = 2
-  vim.api.nvim_win_set_cursor(win, { 1, 0 })
+  vim.api.nvim_win_set_cursor(win, cursor and { math.min(cursor[1], #v.lines), cursor[2] } or { 1, 0 })
 
   local group = vim.api.nvim_create_augroup('zig-analyzer.view.' .. buf, { clear = true })
   vim.api.nvim_create_autocmd('BufWipeout', {
